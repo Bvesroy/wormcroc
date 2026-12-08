@@ -1,0 +1,63 @@
+name: Mirror to GitLab
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    name: Push mirror to GitLab
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check GitLab mirror secrets
+        id: check
+        env:
+          GITLAB_MIRROR_URL: ${{ secrets.GITLAB_MIRROR_URL }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          if [ -z "$GITLAB_MIRROR_URL" ] || [ -z "$GITLAB_TOKEN" ]; then
+            echo "::notice::GITLAB_MIRROR_URL or GITLAB_TOKEN is not configured; skipping GitLab mirror."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout full history
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Force-push main and tags to GitLab mirror
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GITLAB_MIRROR_URL: ${{ secrets.GITLAB_MIRROR_URL }}
+          GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          AUTH_USER="${GITLAB_USERNAME:-oauth2}"
+          TARGET_URL=$(python3 - <<'PY'
+          import os
+          import urllib.parse
+
+          raw_url = os.environ["GITLAB_MIRROR_URL"].strip()
+          user = urllib.parse.quote(os.environ.get("GITLAB_USERNAME", "").strip() or "oauth2", safe="")
+          token = urllib.parse.quote(os.environ["GITLAB_TOKEN"].strip(), safe="")
+          parsed = urllib.parse.urlparse(raw_url)
+          netloc = f"{user}:{token}@{parsed.hostname}"
+          if parsed.port:
+              netloc += f":{parsed.port}"
+          print(urllib.parse.urlunparse((parsed.scheme, netloc, parsed.path, "", "", "")))
+          PY
+          )
+          git remote add gitlab "$TARGET_URL" 2>/dev/null || git remote set-url gitlab "$TARGET_URL"
+          if git show-ref --verify --quiet refs/heads/main; then
+            git push --force gitlab main:main
+          elif git show-ref --verify --quiet refs/remotes/origin/main; then
+            git push --force gitlab origin/main:main
+          fi
+          git push --force gitlab --tags

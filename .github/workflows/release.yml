@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0); defaults to current ref/version"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            artifact: wormcroc-linux-amd64
+            pyinstaller_name: wormcroc-linux-amd64
+          - runner: ubuntu-24.04-arm
+            artifact: wormcroc-linux-arm64
+            pyinstaller_name: wormcroc-linux-arm64
+          - runner: macos-latest
+            artifact: wormcroc-macos-arm64
+            pyinstaller_name: wormcroc-macos-arm64
+          - runner: macos-13
+            artifact: wormcroc-macos-amd64
+            pyinstaller_name: wormcroc-macos-amd64
+          - runner: windows-latest
+            artifact: wormcroc-windows-amd64.exe
+            pyinstaller_name: wormcroc-windows-amd64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Build single-file script
+        run: python scripts/build_single.py
+
+      - name: Build standalone binary with PyInstaller
+        run: |
+          pyinstaller --onefile --clean --name "${{ matrix.pyinstaller_name }}" wormcroc.py
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          ./dist/${{ matrix.artifact }} --version
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: build-binaries
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Build single-file script
+        run: python scripts/build_single.py
+
+      - name: Download all binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble release assets and combined SHA256SUMS
+        run: |
+          cp wormcroc.py install.sh install.ps1 release-assets/
+          (cd release-assets && sha256sum \
+            wormcroc-linux-amd64 \
+            wormcroc-linux-arm64 \
+            wormcroc-macos-arm64 \
+            wormcroc-macos-amd64 \
+            wormcroc-windows-amd64.exe \
+            wormcroc.py \
+            install.sh \
+            install.ps1 > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(python3 wormcroc.py --version | awk '{print $NF}')
+            echo "name=v${VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: wormcroc ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          files: |
+            release-assets/wormcroc-linux-amd64
+            release-assets/wormcroc-linux-arm64
+            release-assets/wormcroc-macos-arm64
+            release-assets/wormcroc-macos-amd64
+            release-assets/wormcroc-windows-amd64.exe
+            release-assets/wormcroc.py
+            release-assets/install.sh
+            release-assets/install.ps1
+            release-assets/SHA256SUMS
+
+      - name: Sync release assets to GitLab Release (optional)
+        env:
+          GITLAB_MIRROR_URL: ${{ secrets.GITLAB_MIRROR_URL }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          if [ -z "$GITLAB_MIRROR_URL" ] || [ -z "$GITLAB_TOKEN" ]; then
+            echo "::notice::GITLAB_MIRROR_URL or GITLAB_TOKEN not configured; skipping GitLab release sync."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          mirror_url = os.environ["GITLAB_MIRROR_URL"].strip().rstrip("/")
+          if mirror_url.endswith(".git"):
+              mirror_url = mirror_url[:-4]
+          token = os.environ["GITLAB_TOKEN"].strip()
+          tag = os.environ["RELEASE_TAG"].strip()
+
+          parsed = urllib.parse.urlparse(mirror_url)
+          api_base = f"{parsed.scheme}://{parsed.netloc}/api/v4"
+          project_path = urllib.parse.quote(parsed.path.lstrip("/"), safe="")
+          headers = {"PRIVATE-TOKEN": token}
+
+          assets_dir = pathlib.Path("release-assets")
+          links = []
+
+          for asset in sorted(assets_dir.iterdir()):
+              if not asset.is_file():
+                  continue
+              pkg_url = (
+                  f"{api_base}/projects/{project_path}/packages/generic/"
+                  f"wormcroc/{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(asset.name, safe='')}"
+              )
+              req = urllib.request.Request(pkg_url, data=asset.read_bytes(), method="PUT", headers=headers)
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  if resp.status not in (200, 201):
+                      raise RuntimeError(f"Failed to upload {asset.name}: HTTP {resp.status}")
+              links.append({"name": asset.name, "url": pkg_url})
+
+          release_payload = json.dumps({
+              "name": f"wormcroc {tag}",
+              "tag_name": tag,
+              "description": f"Automated release mirror for {tag}.",
+              "assets": {"links": links},
+          }).encode("utf-8")
+
+          rel_url = f"{api_base}/projects/{project_path}/releases"
+          rel_headers = {**headers, "Content-Type": "application/json"}
+          req = urllib.request.Request(rel_url, data=release_payload, method="POST", headers=rel_headers)
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  print(f"Created GitLab release {tag}: HTTP {resp.status}")
+          except urllib.error.HTTPError as exc:
+              if exc.code == 409:
+                  print(f"GitLab release {tag} already exists (HTTP 409); assets uploaded.")
+              else:
+                  raise
+          PY

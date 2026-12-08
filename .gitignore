@@ -1,5 +1,10 @@
 __pycache__/
 *.pyc
 *.bak
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/
 .DS_Store
 wormcroc.py.tmp.*

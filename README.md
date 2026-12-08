@@ -1,67 +1,41 @@
 # wormcroc
 
-**One command for [croc](https://github.com/schollz/croc) and [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) — with drag & drop, on macOS, Linux, Windows, WSL and Termux.**
+**One command for [croc](https://github.com/schollz/croc) and [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) — with drag & drop, scannable QR codes, optional short links, safe receiving, and mirror fallback across macOS, Linux, Windows, WSL, and Termux.**
+
+```sh
+wormcroc send ~/Downloads/report.pdf
+```
 
 ```
-wormcroc send ~/Downloads/report.pdf
-
   wormcroc · croc  →  report.pdf (30.5 MB)
 
-  ┌─────────────────────┐
-  │   hence-antique-color   │
-  └─────────────────────┘
+  ┌───────────────────────┐
+  │  hence-antique-color  │
+  └───────────────────────┘
   code copied to your clipboard (pbcopy)
+
   On the other machine, run:
     wormcroc get hence-antique-color
+  Or open in a browser:
+    https://getcroc.com/?code=hence-antique-color
 ```
 
-On the other side:
+On the receiving machine:
 
-```
+```sh
 wormcroc get hence-antique-color
 ```
 
-That is the whole idea. `wormcroc` is a thin, dependency-free layer that gives both
-transfer engines the same verbs, fixes the file paths your terminal mangles when you
-drop a file onto it, and figures out which engine a code belongs to so you never type
-`croc` or `wormhole` again.
+`wormcroc` is a lightweight wrapper that gives both peer-to-peer transfer engines the same verbs, repairs file paths mangled by terminal drag-and-drop, auto-detects which engine a code belongs to, generates terminal/SVG/PNG QR codes locally, and lands incoming files safely in your Downloads folder without silent overwrites.
 
 ---
 
 ## Install
 
-Pick the line for your machine. Every one of them needs **Python 3.8+** and **at least
-one engine** (`croc` or `magic-wormhole`) — `wormcroc doctor` tells you what is missing.
-
-### macOS / Linux
+### macOS / Linux / WSL / Termux (one-line installer)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh
-```
-
-Then install an engine if you have none:
-
-```sh
-brew install croc magic-wormhole          # macOS
-curl https://getcroc.schollz.com | bash   # Linux: croc
-pipx install magic-wormhole               # Linux: magic-wormhole
-```
-
-### Termux (Android)
-
-```sh
-pkg install python croc
-curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh
-
-# optional second engine (needs a compiler, takes a few minutes)
-pkg install rust binutils libffi openssl && pip install magic-wormhole
-```
-
-Files from `/sdcard` are reachable through the storage symlink:
-
-```sh
-termux-setup-storage
-wormcroc send ~/storage/shared/Download/photo.jpg
 ```
 
 ### Windows (PowerShell)
@@ -70,169 +44,226 @@ wormcroc send ~/storage/shared/Download/photo.jpg
 irm https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.ps1 | iex
 ```
 
-Then install an engine:
+Open a **new** terminal afterwards so the `PATH` change takes effect.
 
-```powershell
-winget install schollz.croc      # croc
-pip install magic-wormhole       # magic-wormhole (needs Python from python.org)
-```
+### How the installer works
 
-Open a **new** terminal afterwards so the PATH change takes effect.
+1. Detects your OS and CPU architecture (`amd64` / `arm64`).
+2. Downloads `SHA256SUMS` and verifies every file's SHA-256 checksum before installing (never installs incomplete or corrupted downloads).
+3. Falls back automatically from **GitHub** to the **GitLab mirror** if GitHub is unreachable.
+4. Installs a standalone release binary when available for your platform, or sets up an isolated Python virtual environment (`~/.local/share/wormcroc/venv` on Unix, `%LOCALAPPDATA%\wormcroc\venv` on Windows) with `segno` for QR code generation.
+5. Checks for `croc` and `magic-wormhole` and offers to install an engine if none is present.
 
-### Manual install (any system, no script)
+### Installer environment variables
+
+| Variable | Effect |
+|---|---|
+| `WORMCROC_MIRROR_URL` | Override the primary download base URL (checked before GitHub and GitLab). |
+| `WORMCROC_BIN` | Override the install directory (default: `~/.local/bin`, `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\wormcroc` on Windows). |
+| `WORMCROC_NO_PATH` | Set to `1` to skip modifying shell profile / `PATH` files. |
+| `WORMCROC_INSTALL_ENGINES` | Non-interactive engine install choice: `croc`, `wormhole`, `both`, or `none`. |
+
+### Manual install (single file, no script)
 
 ```sh
-# download one file, put it on your PATH, done
 curl -fsSLO https://raw.githubusercontent.com/Bvesroy/wormcroc/main/wormcroc.py
 chmod +x wormcroc.py && mv wormcroc.py ~/.local/bin/wormcroc
 ```
 
-### Update / uninstall
+*(For QR code support in manual single-file mode, install `segno`: `pip install segno`.)*
+
+---
+
+## Platform Compatibility Matrix
+
+| Platform | Architecture | Standalone Binary | Python Mode (3.8+) | Notes |
+|---|---|---|---|---|
+| **macOS** (Apple Silicon) | `arm64` | Yes | Yes | `brew install croc magic-wormhole` |
+| **macOS** (Intel) | `amd64` (`x86_64`) | Yes | Yes | `brew install croc magic-wormhole` |
+| **Linux** | `amd64` (`x86_64`) | Yes | Yes | Isolated venv avoids PEP 668 errors |
+| **Linux** | `arm64` (`aarch64`) | Yes | Yes | Isolated venv avoids PEP 668 errors |
+| **Windows** | `amd64` (`x86_64`) | Yes | Yes | PowerShell `install.ps1` |
+| **WSL** (Windows Subsystem for Linux) | `amd64` / `arm64` | Yes | Yes | Uses Linux installer (`install.sh`) |
+| **Android Termux** | `arm64` / `arm` | — | Yes | `pkg install python croc`; run `termux-setup-storage` for `/sdcard` |
+
+---
+
+## Engine Selection & Persistent Configuration
+
+When both `croc` and `magic-wormhole` are installed, `wormcroc` defaults to `preferred_engine = "ask"`:
+
+- In interactive sessions (`wormcroc`, drag-and-drop, or `wormcroc send` in a terminal), it prompts you to choose between `[1] croc` and `[2] magic-wormhole` instead of silently forcing one engine.
+- If only one engine is installed, it uses that engine automatically.
+- You can always override per command with `--croc` or `--wormhole`.
+
+### Persistent configuration (`wormcroc config`)
+
+Settings are stored in `~/.config/wormcroc/config.json` (or `%APPDATA%\wormcroc\config.json` on Windows, overrideable via `WORMCROC_CONFIG`).
 
 ```sh
-wormcroc update                                  # self-update in place
-rm ~/.local/bin/wormcroc                         # uninstall (macOS/Linux)
+wormcroc config list                                  # show all settings
+wormcroc config get preferred_engine                  # read a single key
+wormcroc config set preferred_engine croc             # ask | croc | wormhole
+wormcroc config set default_receive_dir ~/Transfers   # default destination for get
+wormcroc config set overwrite_policy rename           # rename | ask | overwrite | skip
+wormcroc config set qr_auto true                      # auto-print QR on send
+wormcroc config set qr_format svg                     # svg | png | both
+wormcroc config reset                                 # restore defaults
 ```
 
 ---
 
-## Drag & drop
+## Drag & Drop
 
-Run `wormcroc` with no arguments and drag files straight into the terminal window:
-
-```
-  wormcroc › /Users/me/Invoices/Q3 report.pdf
-
-  wormcroc · croc  →  Q3 report.pdf (1.2 MB)
-```
-
-Every terminal escapes dropped paths differently, and `wormcroc` accepts all of them:
-
-| You drop / paste | What lands on the command line | Understood |
-|---|---|---|
-| Finder → Terminal.app | `/Users/me/My\ File.pdf` | yes |
-| Finder → iTerm2 / most GUIs | `/Users/me/My File.pdf` | yes |
-| Windows Explorer → cmd | `"C:\Users\me\My File.pdf"` | yes |
-| Windows Explorer → PowerShell | `C:\Users\me\My File.pdf` | yes |
-| Browser / web UI | `file:///Users/me/My%20File.pdf` | yes |
-| Terminal with quoting | `'/Users/me/My File.pdf'` | yes |
-| Several at once | `a.pdf b.pdf c.txt` | yes (packed for wormhole) |
-
-If a path still does not resolve, you get a did-you-mean instead of a stack trace:
+Run `wormcroc` with no arguments and drag files or folders straight into the terminal:
 
 ```
-error: no such file or directory: /Users/me/My File.tx
-  did you mean: /Users/me/My File.txt
+  wormcroc › /Users/me/Invoices/Q3\ report.pdf
 ```
+
+`wormcroc` normalizes backslash escapes, single/double quotes, PowerShell `& '...'` wrappers, `file://` URIs, `$HOME`, and multiple dropped paths at once (automatically zipping multiple files when sending with `magic-wormhole`). If a path has a typo, `wormcroc` suggests the closest match instead of crashing.
 
 ---
 
-## Commands
+## QR Code Sharing & Receiving
 
-```
-wormcroc                     interactive menu (drag & drop lives here)
-wormcroc send <paths...>     send files or a folder  (croc by default)
-wormcroc send --wormhole ... send with magic-wormhole
-wormcroc send <folder>/      folders work as they are
-wormcroc send --text "hi"    send a short text message
-wormcroc get <code>          receive (engine auto-detected from the code)
-wormcroc get <code> -o DIR   receive into a directory
-wormcroc doctor              engines, clipboard, relay reachability
-wormcroc update              update from GitHub
-```
-
-Shorthands, because you type these a lot:
+`wormcroc` generates scannable QR codes **100% locally** using the open-source Python [`segno`](https://pypi.org/project/segno/) library — transfer codes are never sent to external QR-code websites.
 
 ```sh
-wormcroc ~/Pictures/cat.jpg     # bare path  → send
-wormcroc 4-purple-horse         # bare code  → receive
-wormcroc https://getcroc.com/?code=hence-antique-color
+wormcroc send report.pdf --qr           # print terminal QR + save SVG
+wormcroc send report.pdf --qr-png       # print terminal QR + save PNG
+wormcroc send report.pdf --no-qr        # suppress auto-QR for this transfer
+wormcroc qr hence-antique-color         # generate QR for an existing code
+wormcroc qr 4-purple-horse --png out.png --no-terminal
 ```
 
-Useful flags:
+### croc QR vs. magic-wormhole QR
 
-| Flag | Effect |
-|---|---|
-| `--croc` / `--wormhole` | force an engine (otherwise croc wins when both exist) |
-| `--code my-secret-words` | use your own code phrase instead of a random one |
-| `--qr` | print a scannable QR code for the receiver |
-| `-o DIR` | receive into `DIR` (`get` only) |
-| `--ask` | ask before accepting an incoming file (`get` only) |
-
-Codes are always copied to your clipboard (`pbcopy` / `clip` / `wl-copy` / `xclip` /
-`xsel` / `termux-clipboard-set`), so the receiver usually just pastes.
-
----
-
-## Why two engines
-
-| | croc | magic-wormhole |
+| Engine | QR Payload | What happens when scanned |
 |---|---|---|
-| speed | very fast (parallel channels, native speed) | good |
-| folders & many files | native | one item per code — `wormcroc` zips multiple files for you |
-| browser receiver | yes, `getcroc.com/?code=...` | no |
-| text messages | yes | yes |
-| works when one relay is blocked | its own relay | its own relay |
-| code shape | `word-word-word` | `123-word-word` |
+| **croc** | `https://getcroc.com/?code=<code_phrase>` (or your `--short-link` URL) | Opens the `getcroc.com` browser receiver or lets a mobile app extract the code |
+| **magic-wormhole** | `<code_phrase>` (raw code) | Copies/displays the exact wormhole code; `wormcroc` never invents a fake browser URL for wormhole |
 
-`wormcroc` picks the engine from the code you paste, so the receiver never has to know
-which one the sender used:
-
-```
-4-purple-horse        → magic-wormhole
-hence-antique-color   → croc
-```
-
-Multi-file magic-wormhole transfers are packed into a single zip with the code as its
-name, and the temp archive is deleted when the transfer ends.
+Exported SVG and PNG files are saved to `~/.local/share/wormcroc/qr/` (or `%LOCALAPPDATA%\wormcroc\qr\` on Windows) unless overridden by `qr_export_dir` or `--svg`/`--png`.
 
 ---
 
-## Security
+## Automatic Short Links (Shlink & YOURLS)
 
-Neither tool is a cloud upload: the file goes from your machine to the other machine,
-encrypted end-to-end with a key derived from the code phrase. The relays only
-introduce the two peers and fall back to forwarding ciphertext if the direct connection
-cannot be punched through.
+For `croc` transfers, `wormcroc` can shorten the `https://getcroc.com/?code=...` browser link using your own **Shlink** or **YOURLS** instance:
 
-What that means in practice:
+```sh
+# Configure Shlink
+wormcroc config set shortlink.provider shlink
+wormcroc config set shortlink.endpoint https://s.example.com
+wormcroc config set shortlink.api_key YOUR_SHLINK_API_KEY
+wormcroc config set shortlink.domain s.example.com      # optional
 
-- **The code is the password.** Anyone with the code can receive the transfer. Share it
-  over a different channel than the one carrying the file when it matters.
-- **One code, one transfer.** Codes are single-use; re-sending needs a new one.
-- **croc 11.7+ does not accept codes on the command line** (they leak into shell
-  history). `wormcroc` passes them through the `CROC_SECRET` environment variable and
-  falls back to the old positional form on older croc builds.
-- `wormcroc` itself never phones home: no telemetry, no config file, no network calls
-  except the engines it launches and `wormcroc update`.
+# Or configure YOURLS
+wormcroc config set shortlink.provider yourls
+wormcroc config set shortlink.endpoint https://sho.rt
+wormcroc config set shortlink.api_key YOUR_YOURLS_SIGNATURE
+```
+
+Then shorten on demand or automatically:
+
+```sh
+wormcroc send report.pdf --short-link
+# or enable globally:
+wormcroc config set shortlink.auto true
+```
+
+Environment variables `WORMCROC_SHORTLINK_PROVIDER`, `WORMCROC_SHORTLINK_ENDPOINT`, `WORMCROC_SHORTLINK_TOKEN`, and `WORMCROC_SHORTLINK_DOMAIN` override the saved config.
+
+> [!WARNING]
+> **Transfer codes are credentials.** Anyone who can read the short link or your shortener's click logs can derive the transfer key. Only use a shortener you trust, and avoid `--short-link` for sensitive files.
+>
+> - **Fallback behavior:** If the shortener is unconfigured, unreachable, times out, or returns an error, `wormcroc` warns and falls back cleanly to the canonical `https://getcroc.com/?code=...` link so your transfer is never blocked.
+> - **magic-wormhole:** `wormcroc` never sends `magic-wormhole` codes to a URL shortener.
 
 ---
 
-## Troubleshooting
+## Better Receiving Workflow
 
-| Symptom | Fix |
-|---|---|
-| `neither croc nor magic-wormhole is installed` | `brew install croc` / `pipx install magic-wormhole` / `pkg install croc` |
-| relay unreachable | corporate firewall — try the other engine: `wormcroc send --wormhole file` |
-| `croc: command not found` right after install | open a new terminal, or `export PATH="$HOME/.local/bin:$PATH"` |
-| Termux cannot read `/sdcard` | run `termux-setup-storage` once and grant the permission |
-| Windows `.cmd` blocked by policy | use `python %LOCALAPPDATA%\wormcroc\wormcroc.py` or the generated `.ps1` |
-| transfer stalls at 0% | both peers are behind symmetric NAT — the relay fallback is already automatic, just wait |
+Receiving a file (`wormcroc get <code>` or pasting a bare code) is designed to be predictable and safe:
 
-`wormcroc doctor` prints the version of each engine, the clipboard tool it found, and
-whether both relays are reachable — attach that output to any bug report.
+1. **Destination selection:**
+   - Explicit `-o DIR` / `--out DIR` always wins.
+   - Non-interactive `wormcroc get <code>` uses `default_receive_dir` (which defaults to `~/Downloads`, or `~/storage/shared/Download` on Termux).
+   - Interactive mode (`wormcroc` menu → Receive) lets you pick `[1]` Default downloads, `[2]` Current directory, or `[3]` Custom directory.
+   - The absolute destination path is printed before the transfer starts.
+2. **Safe staging & collision handling:**
+   - Incoming files land in a temporary staging directory inside the destination first, so interrupted transfers never leave partial files or overwrite existing data.
+   - On completion, files are moved into place according to `overwrite_policy` (`rename` by default → `report (1).pdf`, or `ask` / `overwrite` / `skip`). Override per command with `--rename`, `--ask`, `--overwrite`, or `--skip`.
 
 ---
 
-## Layout
+## Updating & Mirror Fallback
+
+```sh
+wormcroc update
+```
+
+- Checks **GitHub** (`raw.githubusercontent.com/Bvesroy/wormcroc/main`) first and falls back to the **GitLab mirror** (`gitlab.com/Bvesroy/wormcroc/-/raw/main`) or `WORMCROC_MIRROR_URL` if set.
+- Verifies `SHA256SUMS` before replacing the executable.
+- Validates Python syntax and runs a `--version` smoke test after replacing; automatically rolls back from `.bak` if anything fails.
+
+---
+
+## Complete CLI Reference
 
 ```
-wormcroc.py     the whole tool (single file, stdlib only)
-install.sh      installer for macOS / Linux / Termux / WSL
-install.ps1     installer for Windows PowerShell
+wormcroc                              Interactive menu (drag & drop lives here)
+wormcroc <path>                       Shorthand: send file or folder
+wormcroc <code>                       Shorthand: receive (engine auto-detected)
+wormcroc https://getcroc.com/?code=…  Shorthand: receive via croc URL
+
+wormcroc send <paths...>              Send files or a folder
+  --croc / --wormhole                 Force transfer engine
+  --text "message"                    Send a short text message
+  --code <phrase>                     Use a custom transfer code
+  --qr / --no-qr                      Print terminal QR + save SVG
+  --qr-png                            Also save QR as PNG
+  --short-link                        Shorten croc browser URL (Shlink/YOURLS)
+
+wormcroc get <code>                   Receive transfer (auto-detects engine)
+  -o, --out DIR                       Receive into DIR
+  --croc / --wormhole                 Force transfer engine
+  --rename / --ask / --overwrite / --skip
+                                      Filename collision policy
+
+wormcroc qr <code>                    Generate QR code for an existing code
+  --engine croc|wormhole              Override engine detection
+  --svg PATH / --png PATH             Custom output file path
+  --no-terminal                       Skip terminal QR output
+
+wormcroc config list                  Show current configuration
+wormcroc config get <key>             Get a config value (supports dotted keys)
+wormcroc config set <key> <value>     Set a config value
+wormcroc config reset                 Reset configuration to defaults
+
+wormcroc doctor [--no-net]            Check engines, segno, clipboard, relays, mirrors
+wormcroc update [--force]             Self-update with SHA-256 & mirror fallback
+wormcroc --version                    Print wormcroc version
 ```
+
+---
+
+## Security Notes
+
+- **End-to-end encrypted:** Neither `croc` nor `magic-wormhole` uploads your files to cloud storage. Files transfer directly between peers (or as encrypted ciphertext through a relay if NAT traversal requires it) using PAKE-derived keys from the transfer code.
+- **No command-line secret leaks:** On `croc` 11.7+, `wormcroc` passes codes via `CROC_SECRET` instead of command-line arguments so codes do not linger in shell history or process lists.
+- **No external QR leaks:** QR codes are generated offline with `segno`.
+- **Verified updates:** Both `install.sh` / `install.ps1` and `wormcroc update` verify `SHA256SUMS` before installing.
+- **Zero telemetry:** `wormcroc` never phones home; network calls are limited to the transfer engines, `wormcroc update`, `wormcroc doctor` (unless `--no-net`), and your configured short-link server when requested.
+
+---
+
+## Documentation & Troubleshooting
+
+- **[Troubleshooting Guide](docs/TROUBLESHOOTING.md)** — fixes for missing engines, Python/venv issues, Termux storage, Windows execution policy, firewalls, clipboard tools, QR scanning, short links, and mirror fallback.
+- **[GitLab Mirror Setup](docs/GITLAB_MIRROR.md)** — one-time maintainer guide for configuring GitHub → GitLab repository and release mirroring.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). `croc` and `magic-wormhole` are separate projects under
-their own licenses; this tool only drives them.
+MIT — see [LICENSE](LICENSE). `croc` and `magic-wormhole` are separate projects under their own licenses.

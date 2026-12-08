@@ -1,6 +1,6 @@
 # wormcroc
 
-**One command for [croc](https://github.com/schollz/croc) and [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole) — with drag & drop, scannable QR codes, optional short links, safe receiving, and mirror fallback across macOS, Linux, Windows, WSL, and Termux.**
+**One unified CLI for P2P, LAN, and relay file transfers — combining `croc`, `magic-wormhole`, `LocalSend v2`, `lightning-p2p`, and `fsend`, plus optional `Syncthing` sync and `FilePizza` browser gateway, with intelligent auto-routing, BLAKE3 verification, checkpointed resume, drag & drop, scannable QR deep links, and mirror fallback across macOS, Linux, Windows, WSL, and Termux.**
 
 ```sh
 wormcroc send ~/Downloads/report.pdf
@@ -8,6 +8,7 @@ wormcroc send ~/Downloads/report.pdf
 
 ```
   wormcroc · croc  →  report.pdf (30.5 MB)
+  Selected: croc | Reason: Selected croc (score 84.0): croc (relay/P2P, native folder & resume support)
 
   ┌───────────────────────┐
   │  hence-antique-color  │
@@ -16,8 +17,8 @@ wormcroc send ~/Downloads/report.pdf
 
   On the other machine, run:
     wormcroc get hence-antique-color
-  Or open in a browser:
-    https://getcroc.com/?code=hence-antique-color
+  Or scan the QR code / open:
+    wormcroc://receive?engine=croc&code=hence-antique-color&v=1
 ```
 
 On the receiving machine:
@@ -26,7 +27,7 @@ On the receiving machine:
 wormcroc get hence-antique-color
 ```
 
-`wormcroc` is a lightweight wrapper that gives both peer-to-peer transfer engines the same verbs, repairs file paths mangled by terminal drag-and-drop, auto-detects which engine a code belongs to, generates terminal/SVG/PNG QR codes locally, and lands incoming files safely in your Downloads folder without silent overwrites.
+`wormcroc` 3.0 wraps five one-shot transfer engines and two companion integrations under a single command surface, repairs file paths mangled by terminal drag-and-drop, evaluates the best route automatically (`--engine auto`), verifies integrity with BLAKE3 (or BLAKE2b fallback) + SHA-256, tracks transfers in a local SQLite WAL checkpoint store, generates terminal/SVG/PNG QR codes locally, and lands incoming files safely in your Downloads folder without silent overwrites.
 
 ---
 
@@ -46,6 +47,15 @@ irm https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.ps1 | iex
 
 Open a **new** terminal afterwards so the `PATH` change takes effect.
 
+### Optional: BLAKE3 hardware-accelerated hashing
+
+```sh
+pip install "wormcroc[blake3]"
+# or: pip install blake3
+```
+
+*(If `blake3` is not installed, `wormcroc` transparently falls back to stdlib `blake2b` + `sha256` and reports the exact algorithm used.)*
+
 ### How the installer works
 
 1. Detects your OS and CPU architecture (`amd64` / `arm64`).
@@ -53,6 +63,7 @@ Open a **new** terminal afterwards so the `PATH` change takes effect.
 3. Falls back automatically from **GitHub** to the **GitLab mirror** if GitHub is unreachable.
 4. Installs a standalone release binary when available for your platform, or sets up an isolated Python virtual environment (`~/.local/share/wormcroc/venv` on Unix, `%LOCALAPPDATA%\wormcroc\venv` on Windows) with `segno` for QR code generation.
 5. Checks for `croc` and `magic-wormhole` and offers to install an engine if none is present.
+6. Registers the `wormcroc://` URL handler (unless `WORMCROC_NO_HANDLER=1`; Termux requires explicit consent via `--termux-consent` or `WORMCROC_TERMUX_EXTERNAL_APPS=1`).
 
 ### Installer environment variables
 
@@ -62,6 +73,8 @@ Open a **new** terminal afterwards so the `PATH` change takes effect.
 | `WORMCROC_BIN` | Override the install directory (default: `~/.local/bin`, `$PREFIX/bin` on Termux, `%LOCALAPPDATA%\wormcroc` on Windows). |
 | `WORMCROC_NO_PATH` | Set to `1` to skip modifying shell profile / `PATH` files. |
 | `WORMCROC_INSTALL_ENGINES` | Non-interactive engine install choice: `croc`, `wormhole`, `both`, or `none`. |
+| `WORMCROC_NO_HANDLER` | Set to `1` to skip `wormcroc://` URL handler registration. |
+| `WORMCROC_TERMUX_EXTERNAL_APPS` | Set to `1` on Termux to consent to `allow-external-apps = true` in `~/.termux/termux.properties`. |
 
 ### Manual install (single file, no script)
 
@@ -88,26 +101,137 @@ chmod +x wormcroc.py && mv wormcroc.py ~/.local/bin/wormcroc
 
 ---
 
+## 3.0 Adapter & Capability Matrix
+
+WORMCROC 3.0 separates **one-shot transfer engines** (`kind="transfer"`), **persistent sync services** (`kind="sync"`), and **browser gateways** (`kind="gateway"`). Run `wormcroc engines` (or `wormcroc engines --json`) to inspect live availability on your machine.
+
+| Integration | Kind | License | Transport / Binary | Key Capabilities |
+|---|---|---|---|---|
+| **LocalSend v2** (`localsend`) | `transfer` | MIT | Native Python HTTP + UDP `224.0.0.167:53317` (zero external binaries) | `direct_p2p`, `lan`, `offline`, `multi_recipient`, `integrity` (SHA-256) |
+| **Lightning P2P** (`lightning`) | `transfer` | Apache-2.0 | `lightning-p2p` (Rust / `iroh` QUIC) | `direct_p2p`, `relay_fallback`, `lan`, `quic`, `chunking`, `parallelism`, `integrity` (BLAKE3) |
+| **fsend** (`fsend`) | `transfer` | MIT | `fsend` (QUIC direct P2P; replaces archived `quic-send`) | `direct_p2p`, `lan`, `offline`, `quic`, `parallelism`, `integrity` |
+| **croc** (`croc`) | `transfer` | MIT | `croc` (`CROC_SECRET` env on >= 11.7.0) | `direct_p2p`, `relay_fallback`, `lan`, `offline`, `chunking`, `parallelism`, `resume`, `qr_handoff`, `integrity` |
+| **Magic Wormhole** (`wormhole`) | `transfer` | MIT | `wormhole` (auto-zips multi-file sends) | `direct_p2p`, `relay_fallback`, `lan`, `qr_handoff`, `integrity` |
+| **Syncthing** (`syncthing`) | `sync` | MPL-2.0 | `syncthing` CLI + `127.0.0.1:8384` REST API | Continuous folder sync (`status`, `folders`, `pause`, `resume`); never used for one-shot `send`/`get` |
+| **FilePizza v2** (`filepizza`) | `gateway` | BSD-3-Clause | WebRTC browser gateway (`deploy/filepizza/docker-compose.yml`) | `browser_receive`, `direct_p2p`, `chunking`, `multi_recipient`, `qr_handoff` |
+
+---
+
+## Intelligent Auto-Routing
+
+When you pass `--engine auto` or `--to <host-or-device>`, `wormcroc` runs `evaluate_routes(...)` across all five transfer engines and explains why it chose the winner:
+
+```sh
+wormcroc send archive.tar.gz --engine auto
+wormcroc send archive.tar.gz --to 192.168.1.42
+wormcroc send archive.tar.gz --offline
+wormcroc send archive.tar.gz --engine auto --priority high --json
+```
+
+Routing factors:
+- **Availability:** Checks live `AdapterRegistry` availability (`localsend` is always available natively; external binaries are checked on `PATH`).
+- **LAN vs. WAN:** Private, loopback, link-local, `.local` mDNS hosts, and hosts reachable on LocalSend port `53317` favor `localsend` and QUIC engines (`lightning`, `fsend`). Non-LAN / code-only rendezvous favors relay-capable engines (`croc`, `lightning`, `wormhole`).
+- **Constraints:** `--offline` boosts `localsend`/`fsend`/`lightning`/`croc` and penalizes internet-dependent `wormhole`; `require_resume` boosts `croc`; large files (`>= 50 MiB`) favor resume-capable and QUIC engines.
+- **Measured benchmarks:** Stored results from `wormcroc benchmark` boost faster engines.
+
+---
+
+## LocalSend LAN Transfers & Device Discovery
+
+WORMCROC 3.0 includes a native Python implementation of **LocalSend Protocol v2** (HTTP REST `/api/localsend/v2/*` + UDP multicast `224.0.0.167:53317`), requiring no external binaries:
+
+```sh
+wormcroc discover --timeout 2.0         # scan LAN via LocalSend multicast & OS mDNS
+wormcroc devices                         # list known & trusted devices
+wormcroc device trust <device_id>        # explicitly trust a device fingerprint
+wormcroc device revoke <device_id>       # revoke device trust
+wormcroc send photo.jpg --engine localsend --to 192.168.1.42
+```
+
+Discovered devices are **never auto-trusted** (`trusted=False` by default). Incoming LocalSend uploads enforce path-traversal protection, SHA-256 digest verification, and atomic `*.part` -> `os.replace` writes.
+
+---
+
+## Companion Integrations: Syncthing & FilePizza
+
+### Syncthing (Persistent Folder Sync)
+
+```sh
+wormcroc sync status
+wormcroc sync folders
+wormcroc sync pause <folder_id>
+wormcroc sync resume <folder_id>
+```
+
+### FilePizza v2 (Browser WebRTC Gateway)
+
+```sh
+wormcroc gateway status
+wormcroc gateway up                      # starts deploy/filepizza/docker-compose.yml
+wormcroc gateway down
+```
+
+---
+
+## Integrity Verification, Benchmarks, Queue & Daemon
+
+### BLAKE3 / SHA-256 File Verification (`verify`)
+
+```sh
+wormcroc verify ~/Downloads/report.pdf
+wormcroc verify ~/Downloads/report.pdf --json
+```
+
+Streams files in 1 MiB blocks (never loading entire files into RAM), computing BLAKE3 (when `blake3` is installed, else `blake2b` fallback) alongside SHA-256. Chunked transfers use `ChunkManifest` + `ChunkVerifier` (`4 MiB` chunks by default) with `*.part` -> `os.replace` atomic reconstruction and 7 conflict policies (`skip`, `rename`, `replace`, `keep_both`, `compare_hash`, `resume_partial`, `detect_identical`).
+
+### Real Loopback & I/O Benchmarks (`benchmark`)
+
+```sh
+wormcroc benchmark --size 10MB
+wormcroc benchmark --all --size 100MB --json
+```
+
+Measures deterministic local disk write+fsync/read throughput, BLAKE3/SHA-256 hashing speed, peak RSS RAM, CPU time, and real LocalSend v2 HTTP loopback transfer speed, persisting results to SQLite (`benchmark_results`).
+
+### Persistent Transfer Queue & History
+
+```sh
+wormcroc queue                           # list queued/active transfers by priority
+wormcroc pause <transfer_id>
+wormcroc resume <transfer_id>
+wormcroc cancel <transfer_id>
+wormcroc history                         # view past transfers
+wormcroc history search report.pdf       # search history
+wormcroc history export --out hist.json  # export history (JSON or CSV)
+```
+
+### Background Daemon
+
+```sh
+wormcroc daemon start
+wormcroc daemon status
+wormcroc daemon stop
+```
+
+Runs a bounded worker pool (`ThreadPoolExecutor(max_workers=2)` by default) and an authenticated local-only API (Unix domain socket `~/.local/share/wormcroc/wormcroc.sock` with `0600` permissions, or `127.0.0.1` HTTP JSON API requiring a `0600` bearer token in `~/.local/share/wormcroc/daemon.token`). Never binds to `0.0.0.0` by default.
+
+---
+
 ## Engine Selection & Persistent Configuration
 
-When both `croc` and `magic-wormhole` are installed, `wormcroc` defaults to `preferred_engine = "ask"`:
+When both `croc` and `magic-wormhole` are installed and `--engine` is not specified, `wormcroc` defaults to `preferred_engine = "ask"` in interactive terminals and prompts you to choose instead of silently forcing one engine.
 
-- In interactive sessions (`wormcroc`, drag-and-drop, or `wormcroc send` in a terminal), it prompts you to choose between `[1] croc` and `[2] magic-wormhole` instead of silently forcing one engine.
-- If only one engine is installed, it uses that engine automatically.
-- You can always override per command with `--croc` or `--wormhole`.
-
-### Persistent configuration (`wormcroc config`)
-
-Settings are stored in `~/.config/wormcroc/config.json` (or `%APPDATA%\wormcroc\config.json` on Windows, overrideable via `WORMCROC_CONFIG`).
+Settings are stored in `~/.config/wormcroc/config.json` (or `%APPDATA%\wormcroc\config.json` on Windows, overrideable via `WORMCROC_CONFIG`):
 
 ```sh
 wormcroc config list                                  # show all settings
 wormcroc config get preferred_engine                  # read a single key
-wormcroc config set preferred_engine croc             # ask | croc | wormhole
+wormcroc config set preferred_engine croc             # ask | croc | wormhole | auto
 wormcroc config set default_receive_dir ~/Transfers   # default destination for get
 wormcroc config set overwrite_policy rename           # rename | ask | overwrite | skip
 wormcroc config set qr_auto true                      # auto-print QR on send
 wormcroc config set qr_format svg                     # svg | png | both
+wormcroc config set qr_mode uri                       # uri | https | raw
 wormcroc config reset                                 # restore defaults
 ```
 
@@ -125,9 +249,9 @@ Run `wormcroc` with no arguments and drag files or folders straight into the ter
 
 ---
 
-## QR Code Sharing & Receiving
+## QR Code Sharing & One-Scan Deep Links
 
-`wormcroc` generates scannable QR codes **100% locally** using the open-source Python [`segno`](https://pypi.org/project/segno/) library — transfer codes are never sent to external QR-code websites.
+`wormcroc` generates scannable QR codes **100% locally** using [`segno`](https://pypi.org/project/segno/) — transfer codes are never sent to external QR-code websites.
 
 ```sh
 wormcroc send report.pdf --qr           # print terminal QR + save SVG
@@ -137,14 +261,9 @@ wormcroc qr hence-antique-color         # generate QR for an existing code
 wormcroc qr 4-purple-horse --png out.png --no-terminal
 ```
 
-### croc QR vs. magic-wormhole QR
+By default (`qr_mode = "uri"`), QR codes encode a strict `wormcroc://receive?engine=<engine>&code=<code>&v=1` deep link that opens your terminal and runs `wormcroc get` automatically when scanned. You can also configure an HTTPS fallback landing page (`web/index.html` + `web/server.py`) via `landing_url` or `WORMCROC_LANDING_URL`, or switch to `qr_mode = "raw"`.
 
-| Engine | QR Payload | What happens when scanned |
-|---|---|---|
-| **croc** | `https://getcroc.com/?code=<code_phrase>` (or your `--short-link` URL) | Opens the `getcroc.com` browser receiver or lets a mobile app extract the code |
-| **magic-wormhole** | `<code_phrase>` (raw code) | Copies/displays the exact wormhole code; `wormcroc` never invents a fake browser URL for wormhole |
-
-Exported SVG and PNG files are saved to `~/.local/share/wormcroc/qr/` (or `%LOCALAPPDATA%\wormcroc\qr\` on Windows) unless overridden by `qr_export_dir` or `--svg`/`--png`.
+See **[One-Scan QR Deep-Link Specification](docs/ONE_SCAN_QR.md)** for full URI grammar, security allowlists, OS handler registration (`register-handler`, `handler-status`, `handle-uri`, `launch-uri`), and iOS limitations.
 
 ---
 
@@ -216,54 +335,76 @@ wormcroc update
 wormcroc                              Interactive menu (drag & drop lives here)
 wormcroc <path>                       Shorthand: send file or folder
 wormcroc <code>                       Shorthand: receive (engine auto-detected)
+wormcroc wormcroc://receive?...       Shorthand: handle deep-link URI
 wormcroc https://getcroc.com/?code=…  Shorthand: receive via croc URL
 
 wormcroc send <paths...>              Send files or a folder
+  --engine auto|croc|wormhole|lightning|fsend|localsend
   --croc / --wormhole                 Force transfer engine
+  --to DEVICE_OR_HOST                 Target host or discovered device
+  --offline                           Prefer offline/LAN-capable engines
+  --priority critical|high|normal|low Queue priority
   --text "message"                    Send a short text message
   --code <phrase>                     Use a custom transfer code
   --qr / --no-qr                      Print terminal QR + save SVG
   --qr-png                            Also save QR as PNG
   --short-link                        Shorten croc browser URL (Shlink/YOURLS)
+  --json                              Machine-readable JSON output
 
 wormcroc get <code>                   Receive transfer (auto-detects engine)
   -o, --out DIR                       Receive into DIR
   --croc / --wormhole                 Force transfer engine
   --rename / --ask / --overwrite / --skip
-                                      Filename collision policy
 
-wormcroc qr <code>                    Generate QR code for an existing code
-  --engine croc|wormhole              Override engine detection
-  --svg PATH / --png PATH             Custom output file path
-  --no-terminal                       Skip terminal QR output
+wormcroc engines [--json]             Show 3.0 adapter capability matrix
+wormcroc verify <file> [--json]       Stream-verify BLAKE3/BLAKE2b + SHA-256
+wormcroc benchmark [--all] [--size 10MB|100MB|1GB] [--json]
+wormcroc discover [--timeout 2.0] [--json]
+wormcroc devices [--json]             List known & trusted devices
+wormcroc device trust|revoke <id>     Manage device trust
+wormcroc queue                        List queued transfers
+wormcroc pause|resume|cancel <id>     Control queued transfers
+wormcroc history [search QUERY | export [--out PATH]]
+wormcroc sync status|folders|pause|resume <folder_id>
+wormcroc gateway status|up|down       Manage optional FilePizza gateway
+wormcroc daemon start|stop|status     Manage background transfer daemon
+wormcroc relay status|check           Probe croc/wormhole/custom relays
 
-wormcroc config list                  Show current configuration
-wormcroc config get <key>             Get a config value (supports dotted keys)
-wormcroc config set <key> <value>     Set a config value
-wormcroc config reset                 Reset configuration to defaults
-
-wormcroc doctor [--no-net]            Check engines, segno, clipboard, relays, mirrors
-wormcroc update [--force]             Self-update with SHA-256 & mirror fallback
-wormcroc --version                    Print wormcroc version
+wormcroc qr <code> [--engine ...] [--mode uri|https|raw] [--svg PATH] [--png PATH] [--no-terminal]
+wormcroc handle-uri <uri>             Validate & execute a wormcroc:// receive URI
+wormcroc launch-uri <uri>             Open a terminal & run handle-uri
+wormcroc register-handler [--termux-consent]
+wormcroc handler-status
+wormcroc config list|get|set|reset
+wormcroc doctor [--no-net] [--engines]
+wormcroc update [--force]
+wormcroc --version
 ```
 
 ---
 
-## Security Notes
+## Security Model
 
-- **End-to-end encrypted:** Neither `croc` nor `magic-wormhole` uploads your files to cloud storage. Files transfer directly between peers (or as encrypted ciphertext through a relay if NAT traversal requires it) using PAKE-derived keys from the transfer code.
-- **No command-line secret leaks:** On `croc` 11.7+, `wormcroc` passes codes via `CROC_SECRET` instead of command-line arguments so codes do not linger in shell history or process lists.
-- **No external QR leaks:** QR codes are generated offline with `segno`.
-- **Verified updates:** Both `install.sh` / `install.ps1` and `wormcroc update` verify `SHA256SUMS` before installing.
-- **Zero telemetry:** `wormcroc` never phones home; network calls are limited to the transfer engines, `wormcroc update`, `wormcroc doctor` (unless `--no-net`), and your configured short-link server when requested.
+- **End-to-end encrypted transports:** `croc`, `magic-wormhole`, `lightning-p2p`, `fsend`, and `Syncthing` use PAKE or TLS 1.3/QUIC encryption. LocalSend v2 supports HTTPS/TLS and uses plain HTTP only when configured for trusted LAN/loopback.
+- **No command-line secret leaks:** On `croc` 11.7+, `wormcroc` passes codes via `CROC_SECRET` instead of command-line arguments. `redact_secrets()` scrubs tokens and codes from logs.
+- **Persistent device identity & explicit trust:** Local identity is stored in `~/.config/wormcroc/identity.json` with `0600` permissions. Discovered LAN/mDNS devices are never auto-trusted; trust is recorded explicitly in SQLite `trusted_devices`.
+- **Expiring single-use invitations:** `create_invitation` / `validate_invitation` / `consume_invitation` enforce TTL, recipient binding, and replay rejection.
+- **Path-traversal & symlink defense:** `validate_destination_path()` and LocalSend's HTTP receiver reject `../`, absolute paths, null bytes, and symlink escapes outside the destination directory.
+- **Authenticated local daemon:** `daemon.py` binds only to a `0600` Unix socket or `127.0.0.1` with a `0600` bearer token (rejecting `0.0.0.0`).
+- **Strict deep-link allowlist:** `parse_receive_uri()` enforces allowlisted schemes, engines, keys, and code regexes with zero shell interpolation.
+- **Verified updates & zero telemetry:** Both installers and `wormcroc update` verify `SHA256SUMS`; `wormcroc` never phones home.
 
 ---
 
-## Documentation & Troubleshooting
+## Documentation & Reports
 
+- **[Architecture v3](docs/ARCHITECTURE_V3.md)** — Mermaid diagrams for intelligent routing, checkpointed chunk recovery, and the adapter/security architecture.
+- **[One-Scan QR Deep-Link Spec](docs/ONE_SCAN_QR.md)** — `wormcroc://` URI specification, OS URL handlers, and HTTPS fallback.
 - **[Troubleshooting Guide](docs/TROUBLESHOOTING.md)** — fixes for missing engines, Python/venv issues, Termux storage, Windows execution policy, firewalls, clipboard tools, QR scanning, short links, and mirror fallback.
-- **[GitLab Mirror Setup](docs/GITLAB_MIRROR.md)** — one-time maintainer guide for configuring GitHub → GitLab repository and release mirroring.
+- **[GitLab Mirror Setup](docs/GITLAB_MIRROR.md)** — maintainer guide for GitHub → GitLab mirroring.
+- **[Self-Hosted Relays](deploy/relay/docker-compose.yml)** & **[FilePizza Gateway](deploy/filepizza/docker-compose.yml)** — resource-limited Docker Compose stacks.
+- **[Implementation Report](reports/IMPLEMENTATION_REPORT.md)** — 28-phase status, external evaluations, and known limitations.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). `croc` and `magic-wormhole` are separate projects under their own licenses.
+MIT — see [LICENSE](LICENSE). Integrated engines (`croc`, `magic-wormhole`, `LocalSend`, `lightning-p2p`, `fsend`, `Syncthing`, `FilePizza`) are separate projects under their respective licenses.

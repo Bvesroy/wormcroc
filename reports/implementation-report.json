@@ -1,0 +1,259 @@
+{
+  "project": "wormcroc",
+  "version": "3.0.0",
+  "generated_at": "2026-12-09T05:20:00Z",
+  "summary": {
+    "total_phases": 28,
+    "done": 20,
+    "partial": 7,
+    "deferred": 1
+  },
+  "phases": [
+    {
+      "phase": 1,
+      "title": "Core Utilities & Drag-and-Drop Path Repair",
+      "status": "DONE",
+      "files": ["wormcroc/utils.py"],
+      "notes": "Preserves 2.0 path normalization, clipboard helpers, and human_bytes."
+    },
+    {
+      "phase": 2,
+      "title": "Persistent JSON Config & Engine Selection UX",
+      "status": "DONE",
+      "files": ["wormcroc/config.py", "wormcroc/engines.py"],
+      "notes": "Dotted config keys and preferred_engine='ask' interactive prompt."
+    },
+    {
+      "phase": 3,
+      "title": "Local Offline QR Generation & Short Links",
+      "status": "DONE",
+      "files": ["wormcroc/qr.py", "wormcroc/shortlink.py"],
+      "notes": "Local segno SVG/PNG/terminal QR and Shlink/YOURLS with clean fallback."
+    },
+    {
+      "phase": 4,
+      "title": "Safe Receiving Staging & Collision Policies",
+      "status": "DONE",
+      "files": ["wormcroc/receive.py"],
+      "notes": "Staging directory with rename/ask/overwrite/skip collision policies."
+    },
+    {
+      "phase": 5,
+      "title": "Multi-Mirror Self-Update & OS Installers",
+      "status": "DONE",
+      "files": ["wormcroc/updater.py", "install.sh", "install.ps1"],
+      "notes": "GitHub to GitLab mirror fallback, SHA256SUMS verification, and .bak rollback."
+    },
+    {
+      "phase": 6,
+      "title": "One-Scan wormcroc://receive Deep-Link URI",
+      "status": "DONE",
+      "files": ["wormcroc/deeplink.py", "tests/test_deeplink.py"],
+      "notes": "Strict allowlist parser with zero shell interpolation."
+    },
+    {
+      "phase": 7,
+      "title": "OS URL Handlers & HTTPS Landing Fallback",
+      "status": "PARTIAL",
+      "files": ["wormcroc/deeplink.py", "web/index.html", "web/server.py", "docs/ONE_SCAN_QR.md"],
+      "notes": "macOS/Linux/Windows/Termux handlers implemented; iOS lacks terminal deep-link support; osacompile requires unsandboxed host."
+    },
+    {
+      "phase": 8,
+      "title": "SQLite WAL Checkpoint Store & Migrations",
+      "status": "DONE",
+      "files": ["wormcroc/store.py"],
+      "notes": "WAL mode, PRAGMA foreign_keys=ON, integrity_check, schema_version migrations across 12 tables."
+    },
+    {
+      "phase": 9,
+      "title": "Streaming 4 MiB Chunker & BLAKE3/SHA-256",
+      "status": "DONE",
+      "files": ["wormcroc/chunking.py"],
+      "notes": "Bounded 1 MiB streaming reads; blake3 when installed with transparent blake2b + sha256 fallback."
+    },
+    {
+      "phase": 10,
+      "title": "Adaptive Parallelism & 7 Conflict Policies",
+      "status": "DONE",
+      "files": ["wormcroc/chunking.py"],
+      "notes": "AdaptiveParallelismController and 7 deterministic file conflict resolution policies."
+    },
+    {
+      "phase": 11,
+      "title": "Engine Adapter ABC & Capability Registry",
+      "status": "DONE",
+      "files": ["wormcroc/adapters/base.py", "wormcroc/adapters/__init__.py"],
+      "notes": "Capability enum (12 capabilities), SecurityContract, TransferResult, and AdapterRegistry."
+    },
+    {
+      "phase": 12,
+      "title": "croc & magic-wormhole Adapters",
+      "status": "DONE",
+      "files": ["wormcroc/adapters/croc.py", "wormcroc/adapters/wormhole.py"],
+      "notes": "Verified croc 11.7.2 (CROC_SECRET env) and magic-wormhole 0.24.0 (auto-zip)."
+    },
+    {
+      "phase": 13,
+      "title": "fsend QUIC Adapter & quic-send Deprecation",
+      "status": "PARTIAL",
+      "files": ["wormcroc/adapters/fsend.py"],
+      "notes": "Adapter and archived quic-send deprecation detector implemented; fsend binary not installed in local env."
+    },
+    {
+      "phase": 14,
+      "title": "lightning-p2p (iroh QUIC + BLAKE3) Adapter",
+      "status": "PARTIAL",
+      "files": ["wormcroc/adapters/lightning.py"],
+      "notes": "Adapter implemented; lightning-p2p binary not installed in local env."
+    },
+    {
+      "phase": 15,
+      "title": "Native Python LocalSend Protocol v2 Adapter",
+      "status": "DONE",
+      "files": ["wormcroc/adapters/localsend.py"],
+      "notes": "Zero-dependency REST client, ThreadingHTTPServer receiver, path-traversal guard, SHA-256, UDP 53317 multicast."
+    },
+    {
+      "phase": 16,
+      "title": "Syncthing Persistent Sync Service Adapter",
+      "status": "PARTIAL",
+      "files": ["wormcroc/adapters/syncthing.py"],
+      "notes": "REST API adapter (kind='sync') refusing one-shot send/receive; syncthing binary not installed in local env."
+    },
+    {
+      "phase": 17,
+      "title": "Optional FilePizza v2 WebRTC Gateway Adapter",
+      "status": "DONE",
+      "files": ["wormcroc/adapters/filepizza.py"],
+      "notes": "Gateway URL probe and Docker Compose lifecycle helpers (kind='gateway')."
+    },
+    {
+      "phase": 18,
+      "title": "Intelligent Route Selection (evaluate_routes)",
+      "status": "DONE",
+      "files": ["wormcroc/routing.py"],
+      "notes": "Evaluates 5 transfer engines across availability, LAN/WAN, offline, resume, file size, and benchmarks."
+    },
+    {
+      "phase": 19,
+      "title": "Network Monitor & Checkpointed Failover",
+      "status": "DONE",
+      "files": ["wormcroc/routing.py"],
+      "notes": "Background NetworkMonitor thread probing interfaces, gateway, and relays with failover callbacks."
+    },
+    {
+      "phase": 20,
+      "title": "OS Interface Inspection (MultipathManager)",
+      "status": "DONE",
+      "files": ["wormcroc/routing.py"],
+      "notes": "Inspects ifconfig / ip -j addr / netsh and selects healthiest interface."
+    },
+    {
+      "phase": 21,
+      "title": "Native Multi-NIC Packet-Striping Multipath",
+      "status": "DEFERRED",
+      "files": ["wormcroc/routing.py"],
+      "notes": "Deferred; MultipathManager.multipath_supported() honestly returns False without kernel/QUIC multipath."
+    },
+    {
+      "phase": 22,
+      "title": "Deterministic Real Benchmark Harness",
+      "status": "DONE",
+      "files": ["wormcroc/benchmark.py"],
+      "notes": "Measures real disk I/O, BLAKE3/SHA-256 hashing, peak RSS, CPU time, and LocalSend loopback; persists to SQLite."
+    },
+    {
+      "phase": 23,
+      "title": "Persistent Device Identity & Explicit Trust",
+      "status": "DONE",
+      "files": ["wormcroc/security.py"],
+      "notes": "0600 identity.json, HMAC-SHA256 signing, and SQLite trusted_devices management."
+    },
+    {
+      "phase": 24,
+      "title": "Single-Use Invitations, Path Guard & Redaction",
+      "status": "DONE",
+      "files": ["wormcroc/security.py"],
+      "notes": "Expiring single-use invitations, validate_destination_path traversal guard, and redact_secrets."
+    },
+    {
+      "phase": 25,
+      "title": "LAN/mDNS Discovery, Authorized ADB & Relays",
+      "status": "DONE",
+      "files": ["wormcroc/connectivity.py"],
+      "notes": "LocalSend multicast + OS mDNS (never auto-trusts), authorized adb push/pull, and relay probes."
+    },
+    {
+      "phase": 26,
+      "title": "Priority Queue, Multi-Recipient Fan-Out & Schedules",
+      "status": "DONE",
+      "files": ["wormcroc/queue_mgr.py"],
+      "notes": "Priority enum, TransferQueue, per-recipient retry tracking, and ScheduleManager."
+    },
+    {
+      "phase": 27,
+      "title": "Background Daemon, Local IPC/HTTP & Dashboard",
+      "status": "DONE",
+      "files": ["wormcroc/daemon.py", "wormcroc/dashboard.py"],
+      "notes": "Bounded ThreadPoolExecutor(max_workers=2), 0600 Unix socket + 127.0.0.1 HTTP with 0600 bearer token, native notify."
+    },
+    {
+      "phase": 28,
+      "title": "CLI 3.0, Amalgamation, Tests, Docker & Docs",
+      "status": "PARTIAL",
+      "files": ["pyproject.toml", "scripts/build_single.py", "deploy/relay/docker-compose.yml", "deploy/filepizza/docker-compose.yml", "docs/ARCHITECTURE_V3.md", "README.md", "reports/IMPLEMENTATION_REPORT.md", "reports/implementation-report.json"],
+      "notes": "Docs, reports, packaging, and Docker Compose complete; full cli.py wiring and unsandboxed E2E test validation pending final integration."
+    }
+  ],
+  "external_evaluations": [
+    {
+      "name": "LocalSend (Protocol v2)",
+      "license": "MIT",
+      "role": "LAN P2P transfer",
+      "decision": "adopted_native",
+      "integration": "wormcroc/adapters/localsend.py"
+    },
+    {
+      "name": "Lightning P2P (iroh)",
+      "license": "Apache-2.0",
+      "role": "QUIC + BLAKE3 P2P transfer",
+      "decision": "adopted_subprocess",
+      "integration": "wormcroc/adapters/lightning.py"
+    },
+    {
+      "name": "fsend",
+      "license": "MIT",
+      "role": "Direct QUIC P2P (replaces archived maxomatic458/quic-send)",
+      "decision": "adopted_subprocess",
+      "integration": "wormcroc/adapters/fsend.py"
+    },
+    {
+      "name": "Syncthing",
+      "license": "MPL-2.0",
+      "role": "Persistent continuous folder sync",
+      "decision": "adopted_sync_only",
+      "integration": "wormcroc/adapters/syncthing.py"
+    },
+    {
+      "name": "FilePizza v2",
+      "license": "BSD-3-Clause",
+      "role": "Optional browser WebRTC gateway",
+      "decision": "adopted_gateway",
+      "integration": "wormcroc/adapters/filepizza.py"
+    }
+  ],
+  "architectural_decisions": [
+    "Strict separation of transfer, sync, and gateway adapter kinds so one-shot routing never selects Syncthing or FilePizza.",
+    "Stdlib-first core with optional blake3 extra so single-file amalgamation remains dependency-light.",
+    "Explicit SecurityContract per adapter and zero auto-trust for discovered LAN/mDNS devices.",
+    "Local daemon binds only to 0600 Unix socket or 127.0.0.1 with 0600 bearer token; 0.0.0.0 is rejected."
+  ],
+  "known_limitations": [
+    "lightning-p2p, fsend, and syncthing binaries are not installed in the local environment; live binary transfers were not executed.",
+    "True multi-NIC packet-striping multipath is deferred (MultipathManager.multipath_supported() returns False).",
+    "Sandboxed test runs block loopback TCP connect() and macOS osacompile; unsandboxed host execution is required for full E2E loopback verification.",
+    "iOS lacks a local terminal URL handler for wormcroc://receive deep links.",
+    "Without optional blake3 package, chunking.verify_file falls back to blake2b + sha256."
+  ]
+}

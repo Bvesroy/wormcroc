@@ -14,30 +14,53 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
+import ctypes
 import difflib
 import hashlib
+import hmac
+import http.client
+import http.server
+import io
+import ipaddress
 import json
+import mimetypes
 import os
 import platform
 import plistlib
 import random
 import re
+import resource
+import secrets
 import shlex
 import shutil
+import signal
 import socket
+import socketserver
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from enum import Enum, IntEnum
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
+from urllib.parse import urlparse
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 # ==========================================================================
 # utils.py
@@ -482,6 +505,2066 @@ def set_config_value(key: str, value: Any, cfg: dict[str, Any] | None = None) ->
     parent[leaf] = coerced
     save_config(data)
     return data
+
+# ==========================================================================
+# store.py
+# ==========================================================================
+
+def default_db_path() -> Path:
+    """Return the path to the wormcroc SQLite database."""
+    override = os.environ.get("WORMCROC_DB", "").strip()
+    if override:
+        if override == ":memory:":
+            return Path(":memory:")
+        return Path(os.path.expanduser(override))
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "wormcroc" / "wormcroc.db"
+    return Path.home() / ".local" / "share" / "wormcroc" / "wormcroc.db"
+
+
+MIGRATIONS: list[tuple[int, str, list[str]]] = [
+    (
+        1,
+        "Initial wormcroc v2 schema",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS transfers (
+                id TEXT PRIMARY KEY,
+                direction TEXT NOT NULL DEFAULT 'send',
+                engine TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending',
+                priority INTEGER NOT NULL DEFAULT 2,
+                source_path TEXT NOT NULL DEFAULT '',
+                dest_path TEXT NOT NULL DEFAULT '',
+                recipient TEXT NOT NULL DEFAULT '',
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                transferred_bytes INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                completed_at REAL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_transfers_state_prio ON transfers(state, priority, created_at)",
+            """
+            CREATE TABLE IF NOT EXISTS transfer_files (
+                id TEXT PRIMARY KEY,
+                transfer_id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                hash_alg TEXT NOT NULL DEFAULT '',
+                file_hash TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(transfer_id, rel_path)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS transfer_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transfer_id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
+                file_id TEXT REFERENCES transfer_files(id) ON DELETE CASCADE,
+                file_key TEXT NOT NULL DEFAULT '',
+                chunk_index INTEGER NOT NULL,
+                offset_bytes INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                hash_alg TEXT NOT NULL DEFAULT '',
+                chunk_hash TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                UNIQUE(transfer_id, file_key, chunk_index)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_chunks_transfer_state ON transfer_chunks(transfer_id, state, chunk_index)",
+            """
+            CREATE TABLE IF NOT EXISTS devices (
+                device_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 0,
+                protocol TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL DEFAULT '',
+                capabilities_json TEXT NOT NULL DEFAULT '{}',
+                last_seen REAL NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS trusted_devices (
+                device_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                public_fingerprint TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                trusted_at REAL NOT NULL,
+                revoked_at REAL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS engine_profiles (
+                engine TEXT PRIMARY KEY,
+                binary_path TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '',
+                avg_mbps REAL NOT NULL DEFAULT 0.0,
+                reliability_score REAL NOT NULL DEFAULT 1.0,
+                supports_resume INTEGER NOT NULL DEFAULT 0,
+                supports_lan INTEGER NOT NULL DEFAULT 0,
+                supports_offline INTEGER NOT NULL DEFAULT 0,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS network_routes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_host TEXT NOT NULL DEFAULT '',
+                engine TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'auto',
+                score REAL NOT NULL DEFAULT 0.0,
+                latency_ms REAL,
+                reason TEXT NOT NULL DEFAULT '',
+                multipath_supported INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS benchmark_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                engine TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                throughput_mbps REAL NOT NULL DEFAULT 0.0,
+                disk_read_mbps REAL NOT NULL DEFAULT 0.0,
+                disk_write_mbps REAL NOT NULL DEFAULT 0.0,
+                hash_alg TEXT NOT NULL DEFAULT '',
+                hash_mbps REAL NOT NULL DEFAULT 0.0,
+                peak_rss_bytes INTEGER NOT NULL DEFAULT 0,
+                cpu_seconds REAL NOT NULL DEFAULT 0.0,
+                duration_seconds REAL NOT NULL DEFAULT 0.0,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_benchmarks_engine_time ON benchmark_results(engine, created_at)",
+            """
+            CREATE TABLE IF NOT EXISTS transfer_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transfer_id TEXT,
+                direction TEXT NOT NULL DEFAULT 'send',
+                engine TEXT NOT NULL DEFAULT '',
+                peer TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'completed',
+                sha256 TEXT NOT NULL DEFAULT '',
+                hash_alg TEXT NOT NULL DEFAULT '',
+                file_hash TEXT NOT NULL DEFAULT '',
+                duration_seconds REAL NOT NULL DEFAULT 0.0,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_history_created ON transfer_history(created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                transfer_spec_json TEXT NOT NULL,
+                run_at REAL,
+                interval_seconds REAL,
+                when_device TEXT NOT NULL DEFAULT '',
+                when_network TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at REAL,
+                next_run_at REAL,
+                created_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                level TEXT NOT NULL DEFAULT 'info',
+                category TEXT NOT NULL DEFAULT 'general',
+                message TEXT NOT NULL,
+                transfer_id TEXT,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS invitations (
+                token_hash TEXT PRIMARY KEY,
+                invitation_id TEXT NOT NULL UNIQUE,
+                sender_device_id TEXT NOT NULL DEFAULT '',
+                recipient_device_id TEXT NOT NULL DEFAULT '',
+                transfer_id TEXT,
+                expires_at REAL NOT NULL,
+                consumed_at REAL,
+                revoked_at REAL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_invitations_expires ON invitations(expires_at)",
+        ],
+    ),
+]
+
+
+def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+def _json_dumps(data: Any) -> str:
+    return json.dumps(data if data is not None else {}, sort_keys=True)
+
+
+class Store:
+    """Thread-safe SQLite store with WAL mode, foreign keys, and migrations."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        raw = db_path if db_path is not None else default_db_path()
+        self.is_memory = str(raw) == ":memory:"
+        self.db_path = Path(":memory:") if self.is_memory else Path(os.path.expanduser(str(raw)))
+        self._lock = threading.RLock()
+
+        if not self.is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._configure_connection()
+        self._migrate()
+
+    def _configure_connection(self) -> None:
+        with self._lock:
+            if not self.is_memory:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=30000")
+            self.integrity_check()
+
+    def integrity_check(self) -> bool:
+        """Run ``PRAGMA integrity_check`` and raise RuntimeError if corrupted."""
+        with self._lock:
+            rows = self._conn.execute("PRAGMA integrity_check").fetchall()
+            if len(rows) != 1 or rows[0][0] != "ok":
+                details = ", ".join(str(r[0]) for r in rows)
+                raise RuntimeError(f"SQLite integrity_check failed: {details}")
+            return True
+
+    def schema_version(self) -> int:
+        """Return the highest applied schema migration version."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version"
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def _migrate(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_at REAL NOT NULL,
+                    description TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            current = self.schema_version()
+            for version, description, statements in MIGRATIONS:
+                if version <= current:
+                    continue
+                with self.transaction() as conn:
+                    for stmt in statements:
+                        conn.execute(stmt)
+                    conn.execute(
+                        "INSERT INTO schema_version (version, applied_at, description) VALUES (?, ?, ?)",
+                        (version, time.time(), description),
+                    )
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Execute a block inside an atomic SQLite transaction."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
+        """Execute a single SQL statement atomically."""
+        with self._lock:
+            if self._conn.in_transaction:
+                return self._conn.execute(sql, params)
+            with self.transaction() as conn:
+                return conn.execute(sql, params)
+
+    def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        """Fetch a single row as a dict, or None."""
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return _row_to_dict(row)
+
+    def query_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        """Fetch all matching rows as a list of dicts."""
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Transfers & Chunks
+    # ------------------------------------------------------------------
+
+    def create_transfer(
+        self,
+        *,
+        transfer_id: str | None = None,
+        direction: str = "send",
+        engine: str = "",
+        code: str = "",
+        state: str = "pending",
+        priority: int = 2,
+        source_path: str = "",
+        dest_path: str = "",
+        recipient: str = "",
+        total_bytes: int = 0,
+        transferred_bytes: int = 0,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert a new transfer record and return it."""
+        tid = transfer_id or uuid.uuid4().hex
+        now = time.time()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO transfers (
+                    id, direction, engine, code, state, priority,
+                    source_path, dest_path, recipient, total_bytes,
+                    transferred_bytes, error, metadata_json,
+                    created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    direction,
+                    engine,
+                    code,
+                    state,
+                    int(priority),
+                    source_path,
+                    dest_path,
+                    recipient,
+                    int(total_bytes),
+                    int(transferred_bytes),
+                    _json_dumps(metadata),
+                    now,
+                    now,
+                    now if state in ("completed", "failed", "cancelled") else None,
+                ),
+            )
+        row = self.get_transfer(tid)
+        assert row is not None
+        return row
+
+    def get_transfer(self, transfer_id: str) -> dict[str, Any] | None:
+        """Return a transfer row by ID."""
+        return self.query_one("SELECT * FROM transfers WHERE id = ?", (transfer_id,))
+
+    def list_transfers(
+        self,
+        *,
+        state: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List transfers ordered by priority and creation time."""
+        if state is not None:
+            return self.query_all(
+                "SELECT * FROM transfers WHERE state = ? ORDER BY priority ASC, created_at ASC LIMIT ?",
+                (state, int(limit)),
+            )
+        return self.query_all(
+            "SELECT * FROM transfers ORDER BY priority ASC, created_at ASC LIMIT ?",
+            (int(limit),),
+        )
+
+    def update_transfer_state(
+        self,
+        transfer_id: str,
+        state: str,
+        *,
+        transferred_bytes: int | None = None,
+        error: str | None = None,
+        code: str | None = None,
+        engine: str | None = None,
+        priority: int | None = None,
+        metadata: dict[str, Any] | None = None,
+        completed_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically update a transfer's state and optional progress fields."""
+        now = time.time()
+        fields = ["state = ?", "updated_at = ?"]
+        params: list[Any] = [state, now]
+
+        if transferred_bytes is not None:
+            fields.append("transferred_bytes = ?")
+            params.append(int(transferred_bytes))
+        if error is not None:
+            fields.append("error = ?")
+            params.append(error)
+        if code is not None:
+            fields.append("code = ?")
+            params.append(code)
+        if engine is not None:
+            fields.append("engine = ?")
+            params.append(engine)
+        if priority is not None:
+            fields.append("priority = ?")
+            params.append(int(priority))
+        if metadata is not None:
+            fields.append("metadata_json = ?")
+            params.append(_json_dumps(metadata))
+        if completed_at is not None:
+            fields.append("completed_at = ?")
+            params.append(float(completed_at))
+        elif state in ("completed", "failed", "cancelled"):
+            fields.append("completed_at = COALESCE(completed_at, ?)")
+            params.append(now)
+
+        params.append(transfer_id)
+        with self.transaction() as conn:
+            conn.execute(
+                f"UPDATE transfers SET {', '.join(fields)} WHERE id = ?",
+                tuple(params),
+            )
+        return self.get_transfer(transfer_id)
+
+    def upsert_chunk(
+        self,
+        transfer_id: str,
+        chunk_index: int,
+        *,
+        file_id: str | None = None,
+        file_key: str = "",
+        offset_bytes: int = 0,
+        size_bytes: int = 0,
+        hash_alg: str = "",
+        chunk_hash: str = "",
+        state: str = "pending",
+        increment_attempts: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically insert or update a chunk checkpoint."""
+        now = time.time()
+        effective_key = file_key or (file_id or "")
+        attempts_inc = 1 if increment_attempts else 0
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO transfer_chunks (
+                    transfer_id, file_id, file_key, chunk_index,
+                    offset_bytes, size_bytes, hash_alg, chunk_hash,
+                    state, attempts, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(transfer_id, file_key, chunk_index) DO UPDATE SET
+                    file_id = COALESCE(excluded.file_id, transfer_chunks.file_id),
+                    offset_bytes = excluded.offset_bytes,
+                    size_bytes = excluded.size_bytes,
+                    hash_alg = CASE WHEN excluded.hash_alg != '' THEN excluded.hash_alg ELSE transfer_chunks.hash_alg END,
+                    chunk_hash = CASE WHEN excluded.chunk_hash != '' THEN excluded.chunk_hash ELSE transfer_chunks.chunk_hash END,
+                    state = excluded.state,
+                    attempts = transfer_chunks.attempts + ?,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    transfer_id,
+                    file_id,
+                    effective_key,
+                    int(chunk_index),
+                    int(offset_bytes),
+                    int(size_bytes),
+                    hash_alg,
+                    chunk_hash,
+                    state,
+                    attempts_inc,
+                    now,
+                    attempts_inc,
+                ),
+            )
+        row = self.query_one(
+            "SELECT * FROM transfer_chunks WHERE transfer_id = ? AND file_key = ? AND chunk_index = ?",
+            (transfer_id, effective_key, int(chunk_index)),
+        )
+        assert row is not None
+        return row
+
+    def get_pending_chunks(
+        self,
+        transfer_id: str,
+        *,
+        file_id: str | None = None,
+        file_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return unfinished chunks for *transfer_id* ordered by chunk_index."""
+        clauses = ["transfer_id = ?", "state NOT IN ('completed', 'verified')"]
+        params: list[Any] = [transfer_id]
+        if file_id is not None:
+            clauses.append("file_id = ?")
+            params.append(file_id)
+        if file_key is not None:
+            clauses.append("file_key = ?")
+            params.append(file_key)
+        return self.query_all(
+            f"SELECT * FROM transfer_chunks WHERE {' AND '.join(clauses)} ORDER BY chunk_index ASC",
+            tuple(params),
+        )
+
+    # ------------------------------------------------------------------
+    # History, Benchmarks & Events
+    # ------------------------------------------------------------------
+
+    def record_history(
+        self,
+        *,
+        transfer_id: str | None = None,
+        direction: str = "send",
+        engine: str = "",
+        peer: str = "",
+        filename: str = "",
+        size_bytes: int = 0,
+        status: str = "completed",
+        sha256: str = "",
+        hash_alg: str = "",
+        file_hash: str = "",
+        duration_seconds: float = 0.0,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record a completed or failed transfer in ``transfer_history``."""
+        now = time.time()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO transfer_history (
+                    transfer_id, direction, engine, peer, filename,
+                    size_bytes, status, sha256, hash_alg, file_hash,
+                    duration_seconds, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transfer_id,
+                    direction,
+                    engine,
+                    peer,
+                    filename,
+                    int(size_bytes),
+                    status,
+                    sha256,
+                    hash_alg,
+                    file_hash,
+                    float(duration_seconds),
+                    _json_dumps(metadata),
+                    now,
+                ),
+            )
+            row_id = cur.lastrowid
+        row = self.query_one("SELECT * FROM transfer_history WHERE id = ?", (row_id,))
+        assert row is not None
+        return row
+
+    def search_history(
+        self,
+        query: str = "",
+        *,
+        direction: str | None = None,
+        engine: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Search ``transfer_history`` with optional text and field filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append(
+                "(filename LIKE ? OR peer LIKE ? OR engine LIKE ? OR COALESCE(transfer_id, '') LIKE ? OR status LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+        if direction is not None:
+            clauses.append("direction = ?")
+            params.append(direction)
+        if engine is not None:
+            clauses.append("engine = ?")
+            params.append(engine)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        return self.query_all(
+            f"SELECT * FROM transfer_history {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+
+    def export_history(
+        self,
+        fmt: str = "json",
+        *,
+        query: str = "",
+        limit: int = 1000,
+    ) -> str:
+        """Export matching ``transfer_history`` rows as JSON or CSV."""
+        rows = self.search_history(query=query, limit=limit)
+        norm = fmt.strip().lower()
+        if norm == "json":
+            return json.dumps(rows, indent=2)
+        if norm == "csv":
+            buf = io.StringIO()
+            fieldnames = [
+                "id",
+                "transfer_id",
+                "direction",
+                "engine",
+                "peer",
+                "filename",
+                "size_bytes",
+                "status",
+                "sha256",
+                "hash_alg",
+                "file_hash",
+                "duration_seconds",
+                "metadata_json",
+                "created_at",
+            ]
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in rows:
+                writer.writerow(row)
+            return buf.getvalue()
+        raise ValueError(f"unsupported export format: {fmt!r}")
+
+    def record_benchmark(
+        self,
+        engine: str,
+        *,
+        size_bytes: int = 0,
+        throughput_mbps: float = 0.0,
+        disk_read_mbps: float = 0.0,
+        disk_write_mbps: float = 0.0,
+        hash_alg: str = "",
+        hash_mbps: float = 0.0,
+        peak_rss_bytes: int = 0,
+        cpu_seconds: float = 0.0,
+        duration_seconds: float = 0.0,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Store a benchmark measurement in ``benchmark_results``."""
+        now = time.time()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO benchmark_results (
+                    engine, size_bytes, throughput_mbps, disk_read_mbps,
+                    disk_write_mbps, hash_alg, hash_mbps, peak_rss_bytes,
+                    cpu_seconds, duration_seconds, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    engine,
+                    int(size_bytes),
+                    float(throughput_mbps),
+                    float(disk_read_mbps),
+                    float(disk_write_mbps),
+                    hash_alg,
+                    float(hash_mbps),
+                    int(peak_rss_bytes),
+                    float(cpu_seconds),
+                    float(duration_seconds),
+                    _json_dumps(details),
+                    now,
+                ),
+            )
+            row_id = cur.lastrowid
+        row = self.query_one("SELECT * FROM benchmark_results WHERE id = ?", (row_id,))
+        assert row is not None
+        return row
+
+    def log_event(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        category: str = "general",
+        transfer_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append an event entry to ``events``."""
+        now = time.time()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO events (level, category, message, transfer_id, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (level, category, message, transfer_id, _json_dumps(details), now),
+            )
+            row_id = cur.lastrowid
+        row = self.query_one("SELECT * FROM events WHERE id = ?", (row_id,))
+        assert row is not None
+        return row
+
+    def cleanup_old_records(self, days: int = 90) -> dict[str, int]:
+        """Delete old completed/expired records older than *days* and return counts."""
+        cutoff = time.time() - (max(0, int(days)) * 86400)
+        counts: dict[str, int] = {}
+        with self.transaction() as conn:
+            counts["events"] = conn.execute(
+                "DELETE FROM events WHERE created_at < ?",
+                (cutoff,),
+            ).rowcount
+            counts["network_routes"] = conn.execute(
+                "DELETE FROM network_routes WHERE created_at < ?",
+                (cutoff,),
+            ).rowcount
+            counts["benchmark_results"] = conn.execute(
+                "DELETE FROM benchmark_results WHERE created_at < ?",
+                (cutoff,),
+            ).rowcount
+            counts["transfer_history"] = conn.execute(
+                "DELETE FROM transfer_history WHERE created_at < ?",
+                (cutoff,),
+            ).rowcount
+            counts["invitations"] = conn.execute(
+                "DELETE FROM invitations WHERE expires_at < ? OR (consumed_at IS NOT NULL AND consumed_at < ?) OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+                (cutoff, cutoff, cutoff),
+            ).rowcount
+            counts["transfers"] = conn.execute(
+                "DELETE FROM transfers WHERE state IN ('completed', 'failed', 'cancelled') AND COALESCE(completed_at, updated_at) < ?",
+                (cutoff,),
+            ).rowcount
+        return counts
+
+
+# ----------------------------------------------------------------------
+# Module-level convenience wrappers
+# ----------------------------------------------------------------------
+
+_DEFAULT_STORE: Store | None = None
+_DEFAULT_LOCK = threading.Lock()
+
+
+def get_store(db_path: str | Path | None = None) -> Store:
+    """Return a Store for *db_path*, or the shared default Store."""
+    if db_path is not None:
+        return Store(db_path)
+    global _DEFAULT_STORE
+    with _DEFAULT_LOCK:
+        target = default_db_path()
+        if _DEFAULT_STORE is None or _DEFAULT_STORE.db_path != target:
+            if _DEFAULT_STORE is not None:
+                _DEFAULT_STORE.close()
+            _DEFAULT_STORE = Store(target)
+        return _DEFAULT_STORE
+
+
+@contextmanager
+def _use_store(store: Store | None = None, db_path: str | Path | None = None) -> Iterator[Store]:
+    """Yield an explicit Store, a temporary Store for *db_path*, or the default Store."""
+    if store is not None:
+        yield store
+        return
+    if db_path is not None:
+        with Store(db_path) as tmp:
+            yield tmp
+        return
+    yield get_store()
+
+
+def create_transfer(*, store: Store | None = None, db_path: str | Path | None = None, **kwargs: Any) -> dict[str, Any]:
+    with _use_store(store, db_path) as s:
+        return s.create_transfer(**kwargs)
+
+
+def update_transfer_state(
+    transfer_id: str,
+    state: str,
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any] | None:
+    with _use_store(store, db_path) as s:
+        return s.update_transfer_state(transfer_id, state, **kwargs)
+
+
+def upsert_chunk(
+    transfer_id: str,
+    chunk_index: int,
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    with _use_store(store, db_path) as s:
+        return s.upsert_chunk(transfer_id, chunk_index, **kwargs)
+
+
+def get_pending_chunks(
+    transfer_id: str,
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    with _use_store(store, db_path) as s:
+        return s.get_pending_chunks(transfer_id, **kwargs)
+
+
+def record_history(*, store: Store | None = None, db_path: str | Path | None = None, **kwargs: Any) -> dict[str, Any]:
+    with _use_store(store, db_path) as s:
+        return s.record_history(**kwargs)
+
+
+def search_history(
+    query: str = "",
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    with _use_store(store, db_path) as s:
+        return s.search_history(query=query, **kwargs)
+
+
+def export_history(
+    fmt: str = "json",
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> str:
+    with _use_store(store, db_path) as s:
+        return s.export_history(fmt=fmt, **kwargs)
+
+
+def record_benchmark(
+    engine: str,
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    with _use_store(store, db_path) as s:
+        return s.record_benchmark(engine, **kwargs)
+
+
+def log_event(
+    message: str,
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    with _use_store(store, db_path) as s:
+        return s.log_event(message, **kwargs)
+
+
+def cleanup_old_records(
+    days: int = 90,
+    *,
+    store: Store | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, int]:
+    with _use_store(store, db_path) as s:
+        return s.cleanup_old_records(days=days)
+
+# ==========================================================================
+# chunking.py
+# ==========================================================================
+
+try:
+    import blake3 as _blake3  # type: ignore[import-not-found]
+
+    HAS_BLAKE3 = True
+except ImportError:
+    _blake3 = None
+    HAS_BLAKE3 = False
+
+DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
+READ_BLOCK_SIZE = 1024 * 1024  # 1 MiB streaming buffer
+PARALLEL_PROFILES = ("conservative", "balanced", "high")
+CONFLICT_POLICIES = (
+    "skip",
+    "rename",
+    "replace",
+    "keep_both",
+    "compare_hash",
+    "resume_partial",
+    "detect_identical",
+)
+
+
+def preferred_hash_algorithm() -> str:
+    """Return ``'blake3'`` when ``blake3`` is installed, else ``'blake2b'``."""
+    return "blake3" if HAS_BLAKE3 else "blake2b"
+
+
+def create_hasher(algorithm: str | None = None) -> tuple[str, Any]:
+    """Return ``(actual_algorithm, hasher_object)`` with transparent fallback."""
+    req = (algorithm or "auto").strip().lower()
+    if req in ("", "auto", "blake3"):
+        if HAS_BLAKE3 and _blake3 is not None:
+            return "blake3", _blake3.blake3()
+        if req == "blake3":
+            # Explicit blake3 requested without package installed -> fall back to blake2b
+            return "blake2b", hashlib.blake2b()
+        return "blake2b", hashlib.blake2b()
+    if req == "blake2b":
+        return "blake2b", hashlib.blake2b()
+    if req == "sha256":
+        return "sha256", hashlib.sha256()
+    raise ValueError(f"unsupported hash algorithm: {algorithm!r}")
+
+
+def hash_bytes(data: bytes, algorithm: str | None = None) -> tuple[str, str]:
+    """Hash *data* and return ``(algorithm_used, hex_digest)``."""
+    alg, hasher = create_hasher(algorithm)
+    hasher.update(data)
+    return alg, hasher.hexdigest()
+
+
+def verify_file(
+    path: str | Path,
+    *,
+    expected_hash: str | None = None,
+    expected_alg: str | None = None,
+    expected_sha256: str | None = None,
+    read_size: int = READ_BLOCK_SIZE,
+) -> dict[str, Any]:
+    """Stream *path* to compute primary hash (BLAKE3 if available, else BLAKE2b) + SHA-256."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"file not found: {target}")
+    if read_size <= 0:
+        raise ValueError("read_size must be positive")
+
+    alg, primary = create_hasher(expected_alg)
+    sha = hashlib.sha256()
+    total = 0
+
+    with target.open("rb") as fh:
+        while True:
+            block = fh.read(read_size)
+            if not block:
+                break
+            total += len(block)
+            primary.update(block)
+            sha.update(block)
+
+    primary_hex = primary.hexdigest()
+    sha256_hex = sha.hexdigest()
+
+    verified: bool | None = None
+    if expected_hash is not None or expected_sha256 is not None:
+        ok = True
+        if expected_hash is not None:
+            ok = ok and (primary_hex.lower() == expected_hash.strip().lower())
+        if expected_sha256 is not None:
+            ok = ok and (sha256_hex.lower() == expected_sha256.strip().lower())
+        verified = ok
+
+    return {
+        "path": str(target),
+        "size_bytes": total,
+        "algorithm": alg,
+        "blake3_available": HAS_BLAKE3,
+        "digest": primary_hex,
+        "blake3": primary_hex if alg == "blake3" else None,
+        "blake2b": primary_hex if alg == "blake2b" else None,
+        "sha256": sha256_hex,
+        "verified": verified,
+    }
+
+
+@dataclass(frozen=True)
+class ChunkEntry:
+    """Metadata and cryptographic digest for a single file chunk."""
+
+    index: int
+    offset: int
+    size: int
+    algorithm: str
+    digest: str
+    sha256: str = ""
+
+
+@dataclass
+class ChunkManifest:
+    """Manifest describing a chunked file for independent verification & reconstruction."""
+
+    file_name: str
+    file_size: int
+    chunk_size: int
+    algorithm: str
+    file_digest: str
+    file_sha256: str
+    chunks: list[ChunkEntry] = field(default_factory=list)
+
+    @classmethod
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        algorithm: str | None = None,
+    ) -> ChunkManifest:
+        """Build a ``ChunkManifest`` by streaming *path* without loading it into RAM."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        target = Path(path)
+        if not target.is_file():
+            raise FileNotFoundError(f"file not found: {target}")
+
+        file_size = target.stat().st_size
+        alg, file_primary = create_hasher(algorithm)
+        file_sha = hashlib.sha256()
+        entries: list[ChunkEntry] = []
+
+        block_cap = min(chunk_size, READ_BLOCK_SIZE)
+        offset = 0
+        index = 0
+
+        with target.open("rb") as fh:
+            while offset < file_size or (file_size == 0 and index == 0):
+                _, chunk_primary = create_hasher(alg)
+                chunk_sha = hashlib.sha256()
+                chunk_read = 0
+                remaining = chunk_size
+
+                while remaining > 0:
+                    to_read = min(block_cap, remaining)
+                    block = fh.read(to_read)
+                    if not block:
+                        break
+                    chunk_primary.update(block)
+                    chunk_sha.update(block)
+                    file_primary.update(block)
+                    file_sha.update(block)
+                    chunk_read += len(block)
+                    remaining -= len(block)
+
+                if chunk_read == 0 and file_size > 0:
+                    break
+
+                entries.append(
+                    ChunkEntry(
+                        index=index,
+                        offset=offset,
+                        size=chunk_read,
+                        algorithm=alg,
+                        digest=chunk_primary.hexdigest(),
+                        sha256=chunk_sha.hexdigest(),
+                    )
+                )
+                offset += chunk_read
+                index += 1
+                if file_size == 0:
+                    break
+
+        return cls(
+            file_name=target.name,
+            file_size=file_size,
+            chunk_size=chunk_size,
+            algorithm=alg,
+            file_digest=file_primary.hexdigest(),
+            file_sha256=file_sha.hexdigest(),
+            chunks=entries,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the manifest to a JSON-compatible dictionary."""
+        return {
+            "file_name": self.file_name,
+            "file_size": self.file_size,
+            "chunk_size": self.chunk_size,
+            "algorithm": self.algorithm,
+            "file_digest": self.file_digest,
+            "file_sha256": self.file_sha256,
+            "chunks": [asdict(c) for c in self.chunks],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ChunkManifest:
+        """Deserialize a ``ChunkManifest`` from a dictionary."""
+        chunks = [ChunkEntry(**c) for c in data.get("chunks", [])]
+        return cls(
+            file_name=str(data["file_name"]),
+            file_size=int(data["file_size"]),
+            chunk_size=int(data["chunk_size"]),
+            algorithm=str(data["algorithm"]),
+            file_digest=str(data["file_digest"]),
+            file_sha256=str(data.get("file_sha256", "")),
+            chunks=chunks,
+        )
+
+    def to_json(self) -> str:
+        """Serialize the manifest as formatted JSON."""
+        return json.dumps(self.to_dict(), indent=2)
+
+    @classmethod
+    def from_json(cls, raw: str) -> ChunkManifest:
+        """Deserialize a ``ChunkManifest`` from JSON text."""
+        return cls.from_dict(json.loads(raw))
+
+
+def iter_file_chunks(
+    path: str | Path,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    algorithm: str | None = None,
+) -> Iterator[tuple[ChunkEntry, bytes]]:
+    """Yield ``(ChunkEntry, chunk_bytes)`` one chunk at a time from *path*."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    target = Path(path)
+    file_size = target.stat().st_size
+    alg, _ = create_hasher(algorithm)
+
+    with target.open("rb") as fh:
+        if file_size == 0:
+            _, digest = hash_bytes(b"", alg)
+            _, sha_hex = hash_bytes(b"", "sha256")
+            yield ChunkEntry(0, 0, 0, alg, digest, sha_hex), b""
+            return
+
+        offset = 0
+        index = 0
+        while offset < file_size:
+            data = fh.read(chunk_size)
+            if not data:
+                break
+            _, digest = hash_bytes(data, alg)
+            _, sha_hex = hash_bytes(data, "sha256")
+            entry = ChunkEntry(
+                index=index,
+                offset=offset,
+                size=len(data),
+                algorithm=alg,
+                digest=digest,
+                sha256=sha_hex,
+            )
+            yield entry, data
+            offset += len(data)
+            index += 1
+
+
+def read_chunk_from_file(path: str | Path, offset: int, size: int) -> bytes:
+    """Read a single chunk slice from *path* at *offset*."""
+    with Path(path).open("rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
+
+
+@dataclass(frozen=True)
+class VerificationReport:
+    """Result of verifying a partial or complete file against a ``ChunkManifest``."""
+
+    valid_chunks: list[int]
+    missing_chunks: list[int]
+    corrupted_chunks: list[int]
+    is_complete: bool
+
+
+class ChunkVerifier:
+    """Independent chunk verification and atomic ``*.part -> os.replace`` reconstruction."""
+
+    @staticmethod
+    def verify_chunk(data: bytes, entry: ChunkEntry) -> bool:
+        """Verify *data* length and cryptographic digest against *entry*."""
+        if len(data) != entry.size:
+            return False
+        _, digest = hash_bytes(data, entry.algorithm)
+        if digest.lower() != entry.digest.lower():
+            return False
+        if entry.sha256:
+            _, sha_hex = hash_bytes(data, "sha256")
+            if sha_hex.lower() != entry.sha256.lower():
+                return False
+        return True
+
+    @staticmethod
+    def verify_part_file(part_path: str | Path, manifest: ChunkManifest) -> VerificationReport:
+        """Inspect *part_path* and classify each chunk as valid, missing, or corrupted."""
+        target = Path(part_path)
+        valid: list[int] = []
+        missing: list[int] = []
+        corrupted: list[int] = []
+
+        if not target.is_file():
+            missing = [c.index for c in manifest.chunks]
+            return VerificationReport(valid, missing, corrupted, False)
+
+        actual_size = target.stat().st_size
+        with target.open("rb") as fh:
+            for entry in manifest.chunks:
+                if actual_size < entry.offset + entry.size:
+                    missing.append(entry.index)
+                    continue
+                fh.seek(entry.offset)
+                # Stream-verify chunk in READ_BLOCK_SIZE pieces to keep RAM bounded
+                _, primary = create_hasher(entry.algorithm)
+                sha = hashlib.sha256()
+                rem = entry.size
+                read_total = 0
+                while rem > 0:
+                    blk = fh.read(min(READ_BLOCK_SIZE, rem))
+                    if not blk:
+                        break
+                    primary.update(blk)
+                    sha.update(blk)
+                    read_total += len(blk)
+                    rem -= len(blk)
+
+                if read_total != entry.size:
+                    missing.append(entry.index)
+                elif primary.hexdigest().lower() != entry.digest.lower():
+                    corrupted.append(entry.index)
+                elif entry.sha256 and sha.hexdigest().lower() != entry.sha256.lower():
+                    corrupted.append(entry.index)
+                else:
+                    valid.append(entry.index)
+
+        is_complete = not missing and not corrupted and actual_size == manifest.file_size
+        return VerificationReport(valid, missing, corrupted, is_complete)
+
+    @staticmethod
+    def write_chunk(part_path: str | Path, entry: ChunkEntry, data: bytes) -> None:
+        """Verify *data* against *entry* and write it at ``entry.offset`` in *part_path*."""
+        if not ChunkVerifier.verify_chunk(data, entry):
+            raise ValueError(f"chunk {entry.index} failed integrity verification")
+        target = Path(part_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        mode = "r+b" if target.exists() else "w+b"
+        with target.open(mode) as fh:
+            fh.seek(entry.offset)
+            fh.write(data)
+            fh.flush()
+
+    @staticmethod
+    def reconstruct_file(
+        manifest: ChunkManifest,
+        dest_path: str | Path,
+        *,
+        chunk_provider: Callable[[ChunkEntry], bytes] | None = None,
+        part_path: str | Path | None = None,
+    ) -> Path:
+        """Reconstruct *dest_path* via *part_path*, verify all chunks + full file, then ``os.replace``."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(part_path) if part_path is not None else Path(f"{dest}.part")
+
+        if chunk_provider is not None:
+            if not staging.exists():
+                staging.write_bytes(b"")
+            report = ChunkVerifier.verify_part_file(staging, manifest)
+            needed = set(report.missing_chunks) | set(report.corrupted_chunks)
+            for entry in manifest.chunks:
+                if entry.index in needed:
+                    data = chunk_provider(entry)
+                    ChunkVerifier.write_chunk(staging, entry, data)
+
+        final_report = ChunkVerifier.verify_part_file(staging, manifest)
+        if not final_report.is_complete:
+            raise ValueError(
+                f"cannot commit {dest}: missing={final_report.missing_chunks}, "
+                f"corrupted={final_report.corrupted_chunks}"
+            )
+
+        file_check = verify_file(
+            staging,
+            expected_hash=manifest.file_digest,
+            expected_alg=manifest.algorithm,
+            expected_sha256=manifest.file_sha256 or None,
+        )
+        if not file_check["verified"]:
+            raise ValueError(f"whole-file hash mismatch for {staging}")
+
+        os.replace(staging, dest)
+        return dest
+
+
+def available_ram_bytes() -> int:
+    """Estimate available system RAM in bytes using stdlib/OS primitives."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    return kb * 1024
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return kb * 1024
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return int(stat.ullAvailPhys)
+        except Exception:
+            pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                return int(page_size * phys_pages)
+        except Exception:
+            pass
+
+    return 512 * 1024 * 1024
+
+
+class AdaptiveParallelismController:
+    """Bounded ``ThreadPoolExecutor`` controller capped by CPU count and available RAM."""
+
+    def __init__(self, profile: str = "balanced", chunk_size: int = DEFAULT_CHUNK_SIZE) -> None:
+        norm = profile.strip().lower()
+        if norm not in PARALLEL_PROFILES:
+            raise ValueError(f"unknown parallelism profile: {profile!r}")
+        self.profile = norm
+        self.chunk_size = max(1, int(chunk_size))
+
+    def recommended_workers(self, requested: int | None = None) -> int:
+        """Compute bounded worker count from CPU cores, RAM budget, and profile."""
+        cpu = max(1, os.cpu_count() or 1)
+        ram = max(1, available_ram_bytes())
+        # Keep in-flight chunk buffers within 25% of available RAM
+        ram_cap = max(1, int((ram * 0.25) // self.chunk_size))
+
+        if self.profile == "conservative":
+            cap = min(2, cpu, ram_cap)
+        elif self.profile == "balanced":
+            cap = min(max(2, cpu // 2), 8, cpu, ram_cap)
+        else:  # high
+            cap = min(cpu, 16, ram_cap)
+
+        if requested is not None:
+            cap = min(max(1, int(requested)), cpu, ram_cap)
+        return max(1, cap)
+
+    def executor(self, requested: int | None = None) -> ThreadPoolExecutor:
+        """Create a bounded ``ThreadPoolExecutor`` for parallel chunk work."""
+        return ThreadPoolExecutor(max_workers=self.recommended_workers(requested))
+
+
+@dataclass(frozen=True)
+class ConflictResolution:
+    """Outcome of resolving a destination file conflict."""
+
+    action: str  # write | skip | rename | replace | resume | identical
+    target_path: Path
+    part_path: Path | None = None
+    reason: str = ""
+    identical: bool = False
+
+
+def _find_existing_case_aware(directory: Path, filename: str) -> Path | None:
+    """Return an existing path in *directory* matching *filename* (case-aware on case-insensitive FS)."""
+    exact = directory / filename
+    if exact.exists():
+        return exact
+    if not directory.is_dir():
+        return None
+    low = filename.lower()
+    try:
+        for entry in os.scandir(directory):
+            if entry.name.lower() == low:
+                # On a case-insensitive FS, `exact.exists()` would already be True for
+                # the same underlying inode, unless a non-existent/dangling state occurred;
+                # check `os.path.samefile` or `os.path.exists(exact)` to confirm collision.
+                candidate = Path(entry.path)
+                try:
+                    if exact.exists() and os.path.samefile(exact, candidate):
+                        return candidate
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return None
+
+
+def _next_unique_path(directory: Path, filename: str) -> Path:
+    """Return a non-colliding ``stem (n).ext`` path in *directory*."""
+    stem, ext = os.path.splitext(filename)
+    n = 1
+    while True:
+        candidate_name = f"{stem} ({n}){ext}"
+        if _find_existing_case_aware(directory, candidate_name) is None:
+            return directory / candidate_name
+        n += 1
+
+
+def resolve_file_conflict(
+    dest_dir: str | Path,
+    filename: str,
+    policy: str = "rename",
+    *,
+    source_hash: str | None = None,
+    source_alg: str | None = None,
+    source_size: int | None = None,
+) -> ConflictResolution:
+    """Resolve destination collisions safely across case-sensitive and case-insensitive FS."""
+    pol = (policy or "rename").strip().lower()
+    if pol not in CONFLICT_POLICIES:
+        raise ValueError(f"unsupported conflict policy: {policy!r}")
+
+    directory = Path(dest_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / filename
+    part = Path(f"{target}.part")
+    existing = _find_existing_case_aware(directory, filename)
+
+    if pol == "resume_partial":
+        if existing is not None and source_hash is not None:
+            if source_size is None or existing.stat().st_size == source_size:
+                info = verify_file(existing, expected_hash=source_hash, expected_alg=source_alg)
+                if info["verified"]:
+                    return ConflictResolution("identical", existing, reason="destination matches source hash", identical=True)
+        if part.is_file():
+            return ConflictResolution("resume", target, part_path=part, reason="resuming from existing .part file")
+        if existing is None:
+            return ConflictResolution("write", target, part_path=part, reason="no existing destination")
+        renamed = _next_unique_path(directory, filename)
+        return ConflictResolution("rename", renamed, part_path=Path(f"{renamed}.part"), reason="destination exists; renamed")
+
+    if existing is None:
+        return ConflictResolution("write", target, part_path=part, reason="no conflict")
+
+    if pol == "skip":
+        return ConflictResolution("skip", existing, reason="destination exists; skipped")
+
+    if pol == "replace":
+        return ConflictResolution("replace", existing, part_path=part, reason="destination exists; replacing")
+
+    if pol in ("rename", "keep_both"):
+        renamed = _next_unique_path(directory, filename)
+        return ConflictResolution("rename", renamed, part_path=Path(f"{renamed}.part"), reason=f"policy={pol}; renamed")
+
+    # compare_hash / detect_identical
+    if source_hash is not None:
+        size_matches = source_size is None or existing.stat().st_size == source_size
+        if size_matches:
+            info = verify_file(existing, expected_hash=source_hash, expected_alg=source_alg)
+            if info["verified"]:
+                return ConflictResolution("identical", existing, reason="identical hash; skipping transfer", identical=True)
+
+    renamed = _next_unique_path(directory, filename)
+    return ConflictResolution("rename", renamed, part_path=Path(f"{renamed}.part"), reason="content differs; renamed")
+
+# ==========================================================================
+# security.py
+# ==========================================================================
+
+DEFAULT_INVITATION_TTL_SECONDS = 300
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Bearer tokens
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE), r"\1[REDACTED]"),
+    # HTTP header style
+    (re.compile(r"(X-Api-Key\s*[:=]\s*)[^\s,;\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    # URL user:pass@host
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@"),
+        r"\1[REDACTED]:[REDACTED]@",
+    ),
+    # Query string secrets
+    (
+        re.compile(
+            r"([?&](?:api_key|apikey|token|secret|password|passwd|signature|auth)=)[^&\s]+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # JSON / key=value / env var secrets
+    (
+        re.compile(
+            r"([\"']?(?:api_key|secret_key|password|passwd|secret|token|signature|"
+            r"private_key|auth_token|daemon_token|CROC_PASS|WORMCROC_SHORTLINK_TOKEN)"
+            r"[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def identity_path() -> Path:
+    """Return the path to the persistent local device identity file."""
+    override = os.environ.get("WORMCROC_IDENTITY", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    if WINDOWS:
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "wormcroc" / "identity.json"
+    return Path.home() / ".config" / "wormcroc" / "identity.json"
+
+
+def _compute_fingerprint(secret_key: str) -> str:
+    """Derive a deterministic public fingerprint from a local secret key."""
+    digest = hashlib.sha256(f"wormcroc-identity-v1:{secret_key}".encode("utf-8")).hexdigest()
+    return f"sha256:{digest[:32]}"
+
+
+def _enforce_private_perms(path: Path, is_dir: bool = False) -> None:
+    if WINDOWS:
+        return
+    try:
+        os.chmod(path, 0o700 if is_dir else 0o600)
+    except OSError:
+        pass
+
+
+def load_or_create_identity(
+    path: Path | None = None,
+    device_name: str | None = None,
+) -> dict[str, Any]:
+    """Load the persistent device identity or create it with ``0600`` permissions."""
+    target = Path(path) if path is not None else identity_path()
+    if target.is_file():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("device_id")
+                and data.get("public_fingerprint")
+                and data.get("secret_key")
+            ):
+                _enforce_private_perms(target, is_dir=False)
+                return data
+        except Exception:
+            pass
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _enforce_private_perms(target.parent, is_dir=True)
+
+    secret_key = secrets.token_hex(32)
+    identity: dict[str, Any] = {
+        "device_id": f"wc-{secrets.token_hex(12)}",
+        "device_name": device_name or socket.gethostname() or "wormcroc-device",
+        "public_fingerprint": _compute_fingerprint(secret_key),
+        "secret_key": secret_key,
+        "algorithm": "hmac-sha256",
+        "created_at": _utc_now_iso(),
+    }
+
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+    _enforce_private_perms(tmp_path, is_dir=False)
+    os.replace(tmp_path, target)
+    _enforce_private_perms(target, is_dir=False)
+    return identity
+
+
+def sign_payload(payload: str | bytes, secret_key: str) -> str:
+    """Sign *payload* with *secret_key* using HMAC-SHA256."""
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return hmac.new(secret_key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+def verify_payload(payload: str | bytes, signature: str, secret_key: str) -> bool:
+    """Verify an HMAC-SHA256 *signature* in constant time."""
+    if not signature or not secret_key:
+        return False
+    expected = sign_payload(payload, secret_key)
+    return hmac.compare_digest(expected, signature)
+
+
+def _security_default_db_path() -> Path:
+    override = os.environ.get("WORMCROC_DB", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "wormcroc" / "wormcroc.db"
+    return Path.home() / ".local" / "share" / "wormcroc" / "wormcroc.db"
+
+
+def _ensure_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trusted_devices (
+            device_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            public_fingerprint TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            trusted_at REAL NOT NULL,
+            revoked_at REAL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS invitations (
+            token_hash TEXT PRIMARY KEY,
+            invitation_id TEXT NOT NULL UNIQUE,
+            sender_device_id TEXT NOT NULL DEFAULT '',
+            recipient_device_id TEXT NOT NULL DEFAULT '',
+            transfer_id TEXT,
+            expires_at REAL NOT NULL,
+            consumed_at REAL,
+            revoked_at REAL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+@contextmanager
+def _db_conn(store: Any = None) -> Iterator[tuple[sqlite3.Connection, bool]]:
+    """Yield ``(conn, managed_tx)`` from *store*, ``wormcroc.store``, or default DB path.
+
+    When ``managed_tx`` is True, the caller is already inside an outer
+    transaction (such as ``Store.transaction()``) and must not issue
+    ``BEGIN``/``COMMIT``/``ROLLBACK`` directly.
+    """
+    if isinstance(store, sqlite3.Connection):
+        _ensure_tables(store)
+        yield store, False
+        return
+
+    if store is None:
+        try:
+            pass
+
+            store = get_store()
+        except Exception:
+            store = None
+
+    if store is not None:
+        tx_fn = getattr(store, "transaction", None)
+        if callable(tx_fn):
+            with tx_fn() as conn:
+                yield conn, True
+            return
+        for attr in ("conn", "_conn"):
+            maybe = getattr(store, attr, None)
+            if isinstance(maybe, sqlite3.Connection):
+                _ensure_tables(maybe)
+                yield maybe, False
+                return
+        connect_fn = getattr(store, "connect", None)
+        if callable(connect_fn):
+            with connect_fn() as conn:
+                _ensure_tables(conn)
+                yield conn, False
+            return
+
+    db_path = _security_default_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _ensure_tables(conn)
+        yield conn, False
+    finally:
+        conn.close()
+
+
+def trust_device(
+    device_id: str,
+    public_fingerprint: str,
+    device_name: str = "",
+    notes: str = "",
+    store: Any = None,
+) -> dict[str, Any]:
+    """Explicitly trust a remote device in SQLite ``trusted_devices``."""
+    if not device_id or not device_id.strip():
+        raise ValueError("device_id must not be empty")
+    if not public_fingerprint or not public_fingerprint.strip():
+        raise ValueError("public_fingerprint must not be empty")
+
+    now = time.time()
+    did = device_id.strip()
+    with _db_conn(store) as (conn, managed):
+        conn.execute(
+            """
+            INSERT INTO trusted_devices (
+                device_id, name, public_fingerprint, notes, trusted_at, revoked_at
+            )
+            VALUES (?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(device_id) DO UPDATE SET
+                name = excluded.name,
+                public_fingerprint = excluded.public_fingerprint,
+                notes = excluded.notes,
+                trusted_at = excluded.trusted_at,
+                revoked_at = NULL
+            """,
+            (did, device_name.strip(), public_fingerprint.strip(), notes, now),
+        )
+        if not managed:
+            conn.commit()
+        row = conn.execute(
+            "SELECT device_id, name, public_fingerprint, notes, trusted_at, revoked_at "
+            "FROM trusted_devices WHERE device_id = ?",
+            (did,),
+        ).fetchone()
+    if row is None:
+        return {}
+    out = dict(row)
+    out["device_name"] = out["name"]
+    return out
+
+
+def revoke_device(device_id: str, store: Any = None) -> bool:
+    """Revoke a device in ``trusted_devices``. Returns True if an active trust was revoked."""
+    if not device_id or not device_id.strip():
+        return False
+    now = time.time()
+    with _db_conn(store) as (conn, managed):
+        cur = conn.execute(
+            "UPDATE trusted_devices SET revoked_at = ? "
+            "WHERE device_id = ? AND revoked_at IS NULL",
+            (now, device_id.strip()),
+        )
+        if not managed:
+            conn.commit()
+        return cur.rowcount > 0
+
+
+def list_trusted_devices(
+    include_revoked: bool = False,
+    store: Any = None,
+) -> list[dict[str, Any]]:
+    """Return explicitly trusted devices (excluding revoked unless *include_revoked*)."""
+    sql = (
+        "SELECT device_id, name, public_fingerprint, notes, trusted_at, revoked_at "
+        "FROM trusted_devices "
+    )
+    if not include_revoked:
+        sql += "WHERE revoked_at IS NULL "
+    sql += "ORDER BY trusted_at DESC"
+    with _db_conn(store) as (conn, _):
+        rows = conn.execute(sql).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["device_name"] = item["name"]
+        out.append(item)
+    return out
+
+
+def is_trusted(
+    device_id: str,
+    public_fingerprint: str | None = None,
+    store: Any = None,
+) -> bool:
+    """Return True iff *device_id* is actively trusted (and matches *public_fingerprint* if given)."""
+    if not device_id or not device_id.strip():
+        return False
+    with _db_conn(store) as (conn, _):
+        row = conn.execute(
+            "SELECT public_fingerprint FROM trusted_devices "
+            "WHERE device_id = ? AND revoked_at IS NULL",
+            (device_id.strip(),),
+        ).fetchone()
+    if row is None:
+        return False
+    if public_fingerprint is not None:
+        return hmac.compare_digest(str(row["public_fingerprint"]), public_fingerprint.strip())
+    return True
+
+
+def _hash_invitation_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_invitation(
+    sender_device_id: str,
+    recipient_device_id: str = "",
+    transfer_id: str = "",
+    ttl_seconds: int = DEFAULT_INVITATION_TTL_SECONDS,
+    store: Any = None,
+) -> dict[str, Any]:
+    """Create an expiring, single-use transfer invitation backed by SQLite ``invitations``."""
+    if not sender_device_id or not sender_device_id.strip():
+        raise ValueError("sender_device_id must not be empty")
+    if ttl_seconds <= 0:
+        raise ValueError("ttl_seconds must be positive")
+
+    now = time.time()
+    expires_at = now + float(ttl_seconds)
+    invitation_id = f"inv-{secrets.token_hex(8)}"
+    token = f"wcinv_{secrets.token_urlsafe(24)}"
+    token_hash = _hash_invitation_token(token)
+
+    with _db_conn(store) as (conn, managed):
+        conn.execute(
+            """
+            INSERT INTO invitations (
+                invitation_id, token_hash, sender_device_id, recipient_device_id,
+                transfer_id, created_at, expires_at, consumed_at, revoked_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+            """,
+            (
+                invitation_id,
+                token_hash,
+                sender_device_id.strip(),
+                recipient_device_id.strip(),
+                transfer_id.strip() or None,
+                now,
+                expires_at,
+            ),
+        )
+        if not managed:
+            conn.commit()
+
+    return {
+        "invitation_id": invitation_id,
+        "token": token,
+        "sender_device_id": sender_device_id.strip(),
+        "recipient_device_id": recipient_device_id.strip(),
+        "transfer_id": transfer_id.strip(),
+        "created_at": now,
+        "expires_at": expires_at,
+    }
+
+
+def validate_invitation(
+    token: str,
+    recipient_device_id: str | None = None,
+    store: Any = None,
+) -> dict[str, Any]:
+    """Validate an invitation token without consuming it.
+
+    Checks existence, revocation, expiration, single-use status, and recipient binding.
+    """
+    if not token or not token.strip():
+        return {"valid": False, "reason": "empty token"}
+
+    token_hash = _hash_invitation_token(token.strip())
+    with _db_conn(store) as (conn, _):
+        row = conn.execute(
+            "SELECT invitation_id, sender_device_id, recipient_device_id, transfer_id, "
+            "created_at, expires_at, consumed_at, revoked_at "
+            "FROM invitations WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+
+    if row is None:
+        return {"valid": False, "reason": "unknown invitation"}
+    if row["revoked_at"] is not None:
+        return {"valid": False, "reason": "invitation revoked"}
+    if row["consumed_at"] is not None:
+        return {"valid": False, "reason": "invitation already consumed"}
+    if time.time() > float(row["expires_at"]):
+        return {"valid": False, "reason": "invitation expired"}
+
+    bound_recipient = str(row["recipient_device_id"] or "")
+    if bound_recipient:
+        if not recipient_device_id or not hmac.compare_digest(bound_recipient, recipient_device_id.strip()):
+            return {"valid": False, "reason": "recipient mismatch"}
+
+    return {
+        "valid": True,
+        "reason": None,
+        "invitation_id": row["invitation_id"],
+        "sender_device_id": row["sender_device_id"],
+        "recipient_device_id": bound_recipient,
+        "transfer_id": row["transfer_id"],
+        "expires_at": row["expires_at"],
+    }
+
+
+def consume_invitation(
+    token: str,
+    recipient_device_id: str | None = None,
+    store: Any = None,
+) -> dict[str, Any]:
+    """Atomically validate and consume a single-use invitation (prevents replay)."""
+    if not token or not token.strip():
+        return {"consumed": False, "reason": "empty token"}
+
+    token_hash = _hash_invitation_token(token.strip())
+    now = time.time()
+    with _db_conn(store) as (conn, managed):
+        if not managed:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT invitation_id, sender_device_id, recipient_device_id, transfer_id, "
+            "expires_at, consumed_at, revoked_at "
+            "FROM invitations WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+        if row is None:
+            if not managed:
+                conn.rollback()
+            return {"consumed": False, "reason": "unknown invitation"}
+        if row["revoked_at"] is not None:
+            if not managed:
+                conn.rollback()
+            return {"consumed": False, "reason": "invitation revoked"}
+        if row["consumed_at"] is not None:
+            if not managed:
+                conn.rollback()
+            return {"consumed": False, "reason": "invitation already consumed"}
+        if now > float(row["expires_at"]):
+            if not managed:
+                conn.rollback()
+            return {"consumed": False, "reason": "invitation expired"}
+
+        bound_recipient = str(row["recipient_device_id"] or "")
+        if bound_recipient:
+            if not recipient_device_id or not hmac.compare_digest(bound_recipient, recipient_device_id.strip()):
+                if not managed:
+                    conn.rollback()
+                return {"consumed": False, "reason": "recipient mismatch"}
+
+        cur = conn.execute(
+            "UPDATE invitations SET consumed_at = ? "
+            "WHERE invitation_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+            (now, row["invitation_id"]),
+        )
+        if cur.rowcount != 1:
+            if not managed:
+                conn.rollback()
+            return {"consumed": False, "reason": "invitation already consumed"}
+        if not managed:
+            conn.commit()
+
+    return {
+        "consumed": True,
+        "reason": None,
+        "invitation_id": row["invitation_id"],
+        "sender_device_id": row["sender_device_id"],
+        "recipient_device_id": bound_recipient,
+        "transfer_id": row["transfer_id"],
+        "consumed_at": now,
+    }
+
+
+def revoke_invitation(invitation_id: str, store: Any = None) -> bool:
+    """Revoke an unconsumed invitation by ``invitation_id``."""
+    if not invitation_id or not invitation_id.strip():
+        return False
+    now = time.time()
+    with _db_conn(store) as (conn, managed):
+        cur = conn.execute(
+            "UPDATE invitations SET revoked_at = ? "
+            "WHERE invitation_id = ? AND revoked_at IS NULL",
+            (now, invitation_id.strip()),
+        )
+        if not managed:
+            conn.commit()
+        return cur.rowcount > 0
+
+
+def redact_secrets(text: str) -> str:
+    """Redact tokens, passwords, API keys, and credentialed URLs from *text*."""
+    if not text:
+        return text
+    out = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def validate_destination_path(
+    base_dir: str | os.PathLike[str],
+    rel_path: str | os.PathLike[str],
+) -> Path:
+    """Resolve *rel_path* inside *base_dir*, blocking traversal and symlink escapes.
+
+    Raises ``ValueError`` if *rel_path* is empty, absolute, contains ``..``
+    components, or traverses/resolves outside *base_dir* via symlinks.
+    """
+    rel_str = os.fspath(rel_path)
+    if not rel_str or not rel_str.strip():
+        raise ValueError("destination path must not be empty")
+    if "\x00" in rel_str:
+        raise ValueError("destination path contains null byte")
+    if os.path.isabs(rel_str) or rel_str.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel_str):
+        raise ValueError(f"absolute destination paths are not allowed: {rel_str!r}")
+
+    normalized_parts = [p for p in re.split(r"[/\\]+", rel_str) if p and p != "."]
+    if not normalized_parts:
+        raise ValueError(f"destination path resolves to base directory: {rel_str!r}")
+    if any(part == ".." for part in normalized_parts):
+        raise ValueError(f"path traversal ('..') is not allowed: {rel_str!r}")
+
+    base = Path(base_dir).resolve(strict=False)
+    cur = base
+    for part in normalized_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            target = cur.resolve(strict=False)
+            try:
+                target.relative_to(base)
+            except ValueError as exc:
+                raise ValueError(f"symlink escape blocked for {rel_str!r}") from exc
+
+    resolved = cur.resolve(strict=False)
+    try:
+        resolved.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"destination path escapes base directory: {rel_str!r}") from exc
+
+    if resolved == base:
+        raise ValueError(f"destination path must point inside base directory: {rel_str!r}")
+    return resolved
 
 # ==========================================================================
 # engines.py
@@ -1799,8 +3882,8 @@ def handle_receive_uri(
         _maybe_hold(hold)
         return 1
 
-    from .config import default_downloads_dir, load_config
-    from .receive import choose_destination, do_recv
+    pass
+    pass
 
     resolved_cfg = cfg if cfg is not None else load_config()
     dest_hint = (
@@ -2080,6 +4163,5874 @@ def cmd_qr(args, cfg: dict | None = None) -> int:
     return 0
 
 # ==========================================================================
+# connectivity.py
+# ==========================================================================
+
+LOCALSEND_MULTICAST_GROUP = "224.0.0.167"
+LOCALSEND_PORT = 53317
+
+DEFAULT_CROC_RELAY = "croc.schollz.com:9009"
+DEFAULT_WORMHOLE_MAILBOX = "relay.magic-wormhole.io:4000"
+DEFAULT_WORMHOLE_TRANSIT = "transit.magic-wormhole.io:4001"
+
+
+def _discover_localsend_multicast(timeout: float = 2.0) -> list[dict[str, Any]]:
+    """Probe the LocalSend UDP multicast group (224.0.0.167:53317) for peers.
+
+    Discovered devices are always returned with ``trusted=False``.
+    """
+    devices: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.SOCK_DGRAM if False else socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        sock.settimeout(min(0.4, max(0.05, timeout)))
+        try:
+            sock.bind(("", LOCALSEND_PORT))
+        except OSError:
+            # Port 53317 may already be bound by a running LocalSend app; bind ephemeral.
+            sock.bind(("", 0))
+
+        try:
+            mreq = struct.pack(
+                "4s4s",
+                socket.inet_aton(LOCALSEND_MULTICAST_GROUP),
+                socket.inet_aton("0.0.0.0"),
+            )
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        except OSError:
+            pass
+
+        announce = json.dumps(
+            {
+                "alias": socket.gethostname() or "wormcroc",
+                "version": "2.0",
+                "deviceType": "headless",
+                "fingerprint": "wormcroc-probe",
+                "port": LOCALSEND_PORT,
+                "protocol": "https",
+                "download": False,
+                "announce": True,
+            }
+        ).encode("utf-8")
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            sock.sendto(announce, (LOCALSEND_MULTICAST_GROUP, LOCALSEND_PORT))
+        except OSError:
+            pass
+
+        deadline = time.monotonic() + max(0.1, timeout)
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(8192)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                payload = json.loads(data.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("fingerprint") == "wormcroc-probe":
+                continue
+            ip = addr[0]
+            port = int(payload.get("port") or LOCALSEND_PORT)
+            alias = str(payload.get("alias") or ip)
+            key = (ip, port, alias)
+            if key in seen:
+                continue
+            seen.add(key)
+            devices.append(
+                {
+                    "device_id": str(payload.get("fingerprint") or f"{ip}:{port}"),
+                    "name": alias,
+                    "host": ip,
+                    "port": port,
+                    "protocol": str(payload.get("protocol") or "https"),
+                    "source": "localsend_multicast",
+                    "trusted": False,
+                    "metadata": {
+                        "version": payload.get("version"),
+                        "deviceModel": payload.get("deviceModel"),
+                        "deviceType": payload.get("deviceType"),
+                    },
+                }
+            )
+    except OSError:
+        return devices
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return devices
+
+
+def _discover_mdns(timeout: float = 2.0) -> list[dict[str, Any]]:
+    """Browse mDNS services via ``dns-sd`` (macOS) or ``avahi-browse`` (Linux)."""
+    devices: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    browse_timeout = max(0.3, min(timeout, 2.0))
+
+    if sys.platform == "darwin" and have("dns-sd"):
+        for service_type in ("_localsend._tcp", "_wormcroc._tcp"):
+            stdout = ""
+            try:
+                proc = subprocess.run(
+                    ["dns-sd", "-B", service_type, "local"],
+                    capture_output=True,
+                    text=True,
+                    timeout=browse_timeout,
+                )
+                stdout = proc.stdout or ""
+            except subprocess.TimeoutExpired as exc:
+                stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else (
+                    exc.stdout.decode("utf-8", errors="replace") if exc.stdout else ""
+                )
+            except OSError:
+                continue
+            for line in stdout.splitlines():
+                if " Add " not in line:
+                    continue
+                parts = line.split(None, 6)
+                if len(parts) < 7:
+                    continue
+                instance_name = parts[6].strip()
+                key = (service_type, instance_name)
+                if not instance_name or key in seen:
+                    continue
+                seen.add(key)
+                devices.append(
+                    {
+                        "device_id": f"mdns:{service_type}:{instance_name}",
+                        "name": instance_name,
+                        "host": "",
+                        "port": LOCALSEND_PORT if "localsend" in service_type else None,
+                        "protocol": "mdns",
+                        "source": "dns-sd",
+                        "trusted": False,
+                        "metadata": {"service_type": service_type},
+                    }
+                )
+    elif not WINDOWS and have("avahi-browse"):
+        for service_type in ("_localsend._tcp", "_wormcroc._tcp"):
+            try:
+                proc = subprocess.run(
+                    ["avahi-browse", "-rt", "-p", service_type],
+                    capture_output=True,
+                    text=True,
+                    timeout=browse_timeout,
+                )
+                stdout = proc.stdout or ""
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            for line in stdout.splitlines():
+                if not line.startswith("="):
+                    continue
+                cols = line.split(";")
+                if len(cols) < 9:
+                    continue
+                name = cols[3].strip()
+                host = cols[7].strip()
+                port_raw = cols[8].strip()
+                try:
+                    port = int(port_raw)
+                except ValueError:
+                    port = None
+                key = (service_type, f"{name}@{host}:{port}")
+                if key in seen:
+                    continue
+                seen.add(key)
+                devices.append(
+                    {
+                        "device_id": f"mdns:{service_type}:{name}",
+                        "name": name or host,
+                        "host": host,
+                        "port": port,
+                        "protocol": "mdns",
+                        "source": "avahi-browse",
+                        "trusted": False,
+                        "metadata": {"service_type": service_type},
+                    }
+                )
+    return devices
+
+
+def discover_devices(timeout: float = 2.0) -> list[dict[str, Any]]:
+    """Discover nearby devices via LocalSend UDP multicast and OS mDNS.
+
+    Discovered devices are NEVER auto-trusted (``trusted`` is always ``False``).
+    """
+    half = max(0.2, float(timeout) / 2.0)
+    results: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, Any]] = set()
+
+    for dev in _discover_localsend_multicast(timeout=half) + _discover_mdns(timeout=half):
+        dev["trusted"] = False
+        dedup_key = (
+            str(dev.get("name", "")),
+            str(dev.get("host", "")),
+            dev.get("port"),
+        )
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        results.append(dev)
+    return results
+
+
+def adb_devices() -> list[dict[str, Any]]:
+    """Return attached ADB devices and their authorization states."""
+    if not have("adb"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["adb", "devices", "-l"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+
+    if proc.returncode != 0:
+        return []
+
+    devices: list[dict[str, Any]] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial = parts[0]
+        state = parts[1]
+        meta: dict[str, str] = {}
+        for token in parts[2:]:
+            if ":" in token:
+                k, v = token.split(":", 1)
+                meta[k] = v
+        devices.append(
+            {
+                "serial": serial,
+                "state": state,
+                "authorized": state == "device",
+                "model": meta.get("model", ""),
+                "product": meta.get("product", ""),
+                "device": meta.get("device", ""),
+                "transport_id": meta.get("transport_id", ""),
+            }
+        )
+    return devices
+
+
+def adb_transfer(
+    serial: str,
+    local_path: str,
+    remote_path: str,
+    direction: str = "push",
+) -> dict[str, Any]:
+    """Transfer a file to/from an authorized ADB device (``push`` or ``pull``)."""
+    if direction not in ("push", "pull"):
+        raise ValueError(f"direction must be 'push' or 'pull', got {direction!r}")
+    if not serial or not serial.strip():
+        raise ValueError("ADB device serial must not be empty")
+    if not local_path or not remote_path:
+        raise ValueError("local_path and remote_path must not be empty")
+    if not have("adb"):
+        raise RuntimeError("adb binary is not installed or not on PATH")
+
+    attached = adb_devices()
+    matched = next((d for d in attached if d["serial"] == serial), None)
+    if matched is None:
+        raise RuntimeError(f"ADB device {serial!r} is not connected")
+    if not matched["authorized"]:
+        raise RuntimeError(
+            f"ADB device {serial!r} is not authorized (state={matched['state']!r}); "
+            "accept the USB debugging prompt on the device"
+        )
+
+    if direction == "push":
+        if not os.path.exists(local_path):
+            raise FileNotFoundError(f"Local path does not exist: {local_path}")
+        cmd = ["adb", "-s", serial, "push", local_path, remote_path]
+    else:
+        parent = os.path.dirname(os.path.abspath(local_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        cmd = ["adb", "-s", serial, "pull", remote_path, local_path]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300.0)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "adb transfer failed").strip()
+        raise RuntimeError(f"adb {direction} failed for {serial}: {err}")
+
+    return {
+        "ok": True,
+        "serial": serial,
+        "direction": direction,
+        "local_path": local_path,
+        "remote_path": remote_path,
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def _parse_ifconfig(output: str) -> list[dict[str, Any]]:
+    """Parse POSIX ``ifconfig`` output into structured interface records."""
+    interfaces: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    header_re = re.compile(r"^([A-Za-z0-9_.:-]+):\s+flags=\d+<([^>]*)>")
+    bsd_header_re = re.compile(r"^([A-Za-z0-9_.:-]+)\s+Link encap:")
+
+    for line in output.splitlines():
+        m = header_re.match(line) or bsd_header_re.match(line)
+        if m:
+            if current is not None:
+                interfaces.append(current)
+            name = m.group(1)
+            flags = m.group(2).split(",") if m.lastindex and m.lastindex >= 2 else []
+            current = {
+                "name": name,
+                "up": "UP" in flags or "RUNNING" in flags,
+                "loopback": "LOOPBACK" in flags or name.startswith("lo"),
+                "ipv4": [],
+                "ipv6": [],
+                "mac": None,
+            }
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if stripped.startswith("inet "):
+            parts = stripped.split()
+            if len(parts) >= 2:
+                current["ipv4"].append(parts[1].split("/")[0])
+        elif stripped.startswith("inet6 "):
+            parts = stripped.split()
+            if len(parts) >= 2:
+                current["ipv6"].append(parts[1].split("%")[0].split("/")[0])
+        elif stripped.startswith("ether "):
+            parts = stripped.split()
+            if len(parts) >= 2:
+                current["mac"] = parts[1]
+        elif stripped.startswith("status:"):
+            status_val = stripped.split(":", 1)[1].strip().lower()
+            if status_val == "inactive":
+                current["up"] = False
+            elif status_val == "active":
+                current["up"] = True
+
+    if current is not None:
+        interfaces.append(current)
+    return interfaces
+
+
+def network_interfaces() -> list[dict[str, Any]]:
+    """Inspect local network interfaces using standard OS tools."""
+    if not WINDOWS and have("ip"):
+        try:
+            proc = subprocess.run(
+                ["ip", "-j", "addr", "show"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw = json.loads(proc.stdout)
+                out: list[dict[str, Any]] = []
+                for item in raw:
+                    flags = item.get("flags") or []
+                    ipv4 = [
+                        a["local"]
+                        for a in item.get("addr_info", [])
+                        if a.get("family") == "inet" and a.get("local")
+                    ]
+                    ipv6 = [
+                        a["local"]
+                        for a in item.get("addr_info", [])
+                        if a.get("family") == "inet6" and a.get("local")
+                    ]
+                    out.append(
+                        {
+                            "name": item.get("ifname", ""),
+                            "up": "UP" in flags,
+                            "loopback": "LOOPBACK" in flags,
+                            "ipv4": ipv4,
+                            "ipv6": ipv6,
+                            "mac": item.get("address"),
+                        }
+                    )
+                return out
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
+
+    if not WINDOWS and have("ifconfig"):
+        try:
+            proc = subprocess.run(
+                ["ifconfig"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return _parse_ifconfig(proc.stdout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # Portable stdlib fallback using socket.if_nameindex()
+    if hasattr(socket, "if_nameindex"):
+        try:
+            return [
+                {
+                    "name": name,
+                    "up": None,
+                    "loopback": name.startswith("lo"),
+                    "ipv4": [],
+                    "ipv6": [],
+                    "mac": None,
+                }
+                for _, name in socket.if_nameindex()
+            ]
+        except OSError:
+            pass
+    return []
+
+
+def hotspot_status() -> dict[str, Any]:
+    """Return an honest OS-specific local hotspot / Internet Sharing status."""
+    plat = os_label()
+    if plat == "macos":
+        ifaces = network_interfaces()
+        bridge = next((i for i in ifaces if i["name"] == "bridge100"), None)
+        active = bool(bridge and bridge.get("up") and bridge.get("ipv4"))
+        return {
+            "supported": True,
+            "active": active,
+            "interface": "bridge100" if active else None,
+            "ssid": None,
+            "clients": None,
+            "platform": plat,
+            "note": (
+                "macOS Internet Sharing / Personal Hotspot detected on bridge100"
+                if active
+                else "No active macOS bridge100 hotspot interface detected"
+            ),
+        }
+
+    if plat == "linux":
+        if have("nmcli"):
+            try:
+                proc = subprocess.run(
+                    ["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        parts = line.split(":")
+                        if len(parts) >= 3 and "hotspot" in parts[0].lower():
+                            return {
+                                "supported": True,
+                                "active": True,
+                                "interface": parts[2] or None,
+                                "ssid": parts[0] or None,
+                                "clients": None,
+                                "platform": plat,
+                                "note": "Active NetworkManager hotspot connection detected",
+                            }
+                    return {
+                        "supported": True,
+                        "active": False,
+                        "interface": None,
+                        "ssid": None,
+                        "clients": None,
+                        "platform": plat,
+                        "note": "No active NetworkManager hotspot detected",
+                    }
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return {
+            "supported": False,
+            "active": None,
+            "interface": None,
+            "ssid": None,
+            "clients": None,
+            "platform": plat,
+            "note": "Hotspot inspection requires nmcli on Linux",
+        }
+
+    if plat == "windows" and have("netsh"):
+        try:
+            proc = subprocess.run(
+                ["netsh", "wlan", "show", "hostednetwork"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            active = "Status                 : Started" in (proc.stdout or "")
+            return {
+                "supported": True,
+                "active": active,
+                "interface": None,
+                "ssid": None,
+                "clients": None,
+                "platform": plat,
+                "note": "Inspected via netsh wlan show hostednetwork",
+            }
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return {
+        "supported": False,
+        "active": None,
+        "interface": None,
+        "ssid": None,
+        "clients": None,
+        "platform": plat,
+        "note": f"Hotspot status inspection is not available on {plat} without elevated OS permissions",
+    }
+
+
+def _parse_host_port(target: str, default_port: int) -> tuple[str, int]:
+    """Parse ``host:port`` or URL into ``(host, port)``."""
+    if "://" in target:
+        parsed = urllib.parse.urlparse(target)
+        host = parsed.hostname or ""
+        if parsed.port:
+            port = parsed.port
+        elif parsed.scheme in ("https", "wss"):
+            port = 443
+        else:
+            port = 80
+        return host, port
+    if ":" in target:
+        host, port_str = target.rsplit(":", 1)
+        try:
+            return host.strip("[]"), int(port_str)
+        except ValueError:
+            pass
+    return target.strip("[]"), default_port
+
+
+def _connectivity_probe_tcp(host: str, port: int, timeout: float = 3.0) -> tuple[bool, float, str | None]:
+    """Perform a TCP connect probe and return ``(reachable, latency_ms, error)``."""
+    start = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            latency = round((time.monotonic() - start) * 1000.0, 2)
+            return True, latency, None
+    except OSError as exc:
+        latency = round((time.monotonic() - start) * 1000.0, 2)
+        return False, latency, str(exc)
+
+
+def _probe_http(url: str, timeout: float = 3.0) -> tuple[bool, float, int | None, str | None]:
+    """Perform an HTTP/HTTPS GET probe and return ``(reachable, latency_ms, status, error)``."""
+    start = time.monotonic()
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "wormcroc-health/2.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            latency = round((time.monotonic() - start) * 1000.0, 2)
+            return True, latency, getattr(resp, "status", 200), None
+    except urllib.error.HTTPError as exc:
+        # An HTTP 4xx/5xx still proves the relay HTTP endpoint is reachable.
+        latency = round((time.monotonic() - start) * 1000.0, 2)
+        return True, latency, exc.code, None
+    except Exception as exc:
+        latency = round((time.monotonic() - start) * 1000.0, 2)
+        return False, latency, None, str(exc)
+
+
+def check_relays(cfg: dict[str, Any] | None = None, timeout: float = 3.0) -> list[dict[str, Any]]:
+    """Run TCP/HTTP health probes for configured croc, wormhole, and custom relays."""
+    relays_cfg = (cfg or {}).get("relays", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(relays_cfg, dict):
+        relays_cfg = {}
+
+    croc_relay = (
+        os.environ.get("WORMCROC_CROC_RELAY")
+        or os.environ.get("CROC_RELAY")
+        or relays_cfg.get("croc")
+        or DEFAULT_CROC_RELAY
+    )
+    wormhole_mailbox = (
+        os.environ.get("WORMCROC_WORMHOLE_RELAY")
+        or relays_cfg.get("wormhole_mailbox")
+        or DEFAULT_WORMHOLE_MAILBOX
+    )
+    wormhole_transit = (
+        os.environ.get("WORMCROC_WORMHOLE_TRANSIT")
+        or relays_cfg.get("wormhole_transit")
+        or DEFAULT_WORMHOLE_TRANSIT
+    )
+    custom_relays = relays_cfg.get("custom") or []
+    if isinstance(custom_relays, str):
+        custom_relays = [c.strip() for c in custom_relays.split(",") if c.strip()]
+
+    targets: list[tuple[str, str, int]] = [
+        ("croc", str(croc_relay), 9009),
+        ("wormhole_mailbox", str(wormhole_mailbox), 4000),
+        ("wormhole_transit", str(wormhole_transit), 4001),
+    ]
+    for custom in custom_relays:
+        if custom:
+            targets.append(("custom", str(custom), 443))
+
+    results: list[dict[str, Any]] = []
+    for kind, target, default_port in targets:
+        if target.startswith(("http://", "https://")):
+            reachable, latency_ms, status_code, error = _probe_http(target, timeout=timeout)
+            results.append(
+                {
+                    "kind": kind,
+                    "target": target,
+                    "probe_type": "http",
+                    "reachable": reachable,
+                    "latency_ms": latency_ms,
+                    "status_code": status_code,
+                    "error": error,
+                }
+            )
+        else:
+            host, port = _parse_host_port(target, default_port)
+            if not host:
+                results.append(
+                    {
+                        "kind": kind,
+                        "target": target,
+                        "probe_type": "tcp",
+                        "reachable": False,
+                        "latency_ms": 0.0,
+                        "status_code": None,
+                        "error": "invalid relay host",
+                    }
+                )
+                continue
+            reachable, latency_ms, error = _connectivity_probe_tcp(host, port, timeout=timeout)
+            results.append(
+                {
+                    "kind": kind,
+                    "target": f"{host}:{port}",
+                    "probe_type": "tcp",
+                    "reachable": reachable,
+                    "latency_ms": latency_ms,
+                    "status_code": None,
+                    "error": error,
+                }
+            )
+    return results
+
+# ==========================================================================
+# adapters/base.py
+# ==========================================================================
+
+AdapterKind = Literal["transfer", "sync", "gateway"]
+
+
+class Capability(str, Enum):
+    """Capabilities that a transfer, sync, or gateway adapter may support."""
+
+    DIRECT_P2P = "direct_p2p"
+    RELAY_FALLBACK = "relay_fallback"
+    LAN = "lan"
+    QUIC = "quic"
+    RESUME = "resume"
+    CHUNKING = "chunking"
+    PARALLELISM = "parallelism"
+    MULTI_RECIPIENT = "multi_recipient"
+    QR_HANDOFF = "qr_handoff"
+    BROWSER_RECEIVE = "browser_receive"
+    OFFLINE = "offline"
+    INTEGRITY = "integrity"
+
+
+@dataclass(frozen=True)
+class SecurityContract:
+    """Explicit security properties and limitations of an engine adapter."""
+
+    encryption: str
+    peer_auth: str
+    integrity: str
+    relay_visibility: str
+    credential_model: str
+    limitations: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the security contract to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+@dataclass
+class TransferResult:
+    """Normalized outcome returned by adapter send/receive operations."""
+
+    ok: bool
+    engine: str
+    code: str = ""
+    bytes_transferred: int = 0
+    duration_s: float = 0.0
+    error: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the transfer result to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+class EngineAdapter(ABC):
+    """Abstract base class for all WORMCROC 3.0 engine adapters."""
+
+    name: str = ""
+    display_name: str = ""
+    kind: AdapterKind = "transfer"
+    license_name: str = ""
+
+    @abstractmethod
+    def capabilities(self) -> set[Capability]:
+        """Return the set of capabilities supported by this engine."""
+
+    @abstractmethod
+    def security_contract(self) -> SecurityContract:
+        """Return the security contract describing this engine's guarantees."""
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return True if this adapter can be used in the current environment."""
+
+    @abstractmethod
+    def version(self) -> str | None:
+        """Return the detected version string, or None if unavailable."""
+
+    @abstractmethod
+    def probe_health(self) -> dict[str, Any]:
+        """Run a lightweight health check and return structured diagnostics."""
+
+    @abstractmethod
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        """Send files, directories, or text using this adapter."""
+
+    @abstractmethod
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        """Receive files or text using this adapter."""
+
+    def has_capability(self, cap: Capability) -> bool:
+        """Return True if *cap* is supported by this adapter."""
+        return cap in self.capabilities()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a summary dictionary of adapter metadata and capabilities."""
+        return {
+            "name": self.name,
+            "display_name": self.display_name,
+            "kind": self.kind,
+            "license": self.license_name,
+            "available": self.is_available(),
+            "version": self.version(),
+            "capabilities": sorted(c.value for c in self.capabilities()),
+            "security_contract": self.security_contract().to_dict(),
+        }
+
+# ==========================================================================
+# adapters/croc.py
+# ==========================================================================
+
+def _adapters_croc_path_size(paths: list[Path]) -> int:
+    total = 0
+    for p in paths:
+        if p.is_file():
+            total += p.stat().st_size
+        elif p.is_dir():
+            for child in p.rglob("*"):
+                if child.is_file():
+                    total += child.stat().st_size
+    return total
+
+
+def _adapters_croc_normalize_paths(paths: list[str | Path] | str | Path) -> list[Path]:
+    if isinstance(paths, (str, Path)):
+        return [Path(paths)]
+    return [Path(p) for p in paths]
+
+
+class CrocAdapter(EngineAdapter):
+    """Subprocess adapter wrapping the ``croc`` CLI."""
+
+    name = "croc"
+    display_name = "croc"
+    kind = "transfer"
+    license_name = "MIT"
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.RELAY_FALLBACK,
+            Capability.LAN,
+            Capability.RESUME,
+            Capability.CHUNKING,
+            Capability.PARALLELISM,
+            Capability.QR_HANDOFF,
+            Capability.OFFLINE,
+            Capability.INTEGRITY,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="PAKE-derived AEAD (P-384 / ML-KEM-1024 or SPAKE2)",
+            peer_auth="Password-authenticated key exchange (PAKE) with optional SAS confirmation",
+            integrity="Per-chunk and file integrity verification (xxhash / imohash / highway)",
+            relay_visibility=(
+                "Relay observes encrypted ciphertext and room/code hash only; "
+                "peer IP addresses are visible to the relay when P2P fails"
+            ),
+            credential_model="Ephemeral transfer code (passed via CROC_SECRET env on >=11.7.0)",
+            limitations=[
+                "Default public relay (croc.schollz.com:9009) sees peer IPs unless self-hosted or --local",
+                "Security strength depends on transfer code entropy",
+            ],
+        )
+
+    def is_available(self) -> bool:
+        return have("croc")
+
+    def version(self) -> str | None:
+        if not self.is_available():
+            return None
+        try:
+            proc = subprocess.run(
+                ["croc", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+            return lines[0].strip() if lines else "installed"
+        except Exception:
+            return "installed"
+
+    def version_tuple(self) -> tuple[int, int, int] | None:
+        """Parse installed croc semantic version as ``(major, minor, patch)``."""
+        v = self.version() or ""
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+    def uses_env_secret(self) -> bool:
+        """Return True if croc expects ``CROC_SECRET`` in env (>= 11.7.0)."""
+        vt = self.version_tuple()
+        return True if vt is None else vt >= (11, 7, 0)
+
+    def probe_health(self, relay: str = "croc.schollz.com:9009") -> dict[str, Any]:
+        avail = self.is_available()
+        ver = self.version() if avail else None
+        relay_ok = False
+        relay_err = ""
+        if avail and relay:
+            host, _, port_str = relay.rpartition(":")
+            host = host or relay
+            port = int(port_str) if port_str.isdigit() else 9009
+            try:
+                with socket.create_connection((host, port), timeout=2.0):
+                    relay_ok = True
+            except OSError as exc:
+                relay_err = str(exc)
+        return {
+            "ok": avail,
+            "engine": self.name,
+            "version": ver,
+            "uses_env_secret": self.uses_env_secret() if avail else None,
+            "relay": relay,
+            "relay_reachable": relay_ok,
+            "relay_error": relay_err,
+        }
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if not self.is_available():
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="croc binary is not installed",
+            )
+
+        path_list = _adapters_croc_normalize_paths(paths) if paths else []
+        if not text and not path_list:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="no paths or text provided to send",
+            )
+        for p in path_list:
+            if not p.exists():
+                return TransferResult(
+                    ok=False,
+                    engine=self.name,
+                    error=f"path not found: {p}",
+                )
+
+        use_code = code or gen_code("croc")
+        cmd: list[str] = ["croc", "--yes", "--no-update-check"]
+        if kwargs.get("offline"):
+            cmd.append("--local")
+        relay = kwargs.get("relay")
+        if relay:
+            cmd.extend(["--relay", str(relay)])
+        cmd.append("send")
+        cmd.extend(["--code", use_code])
+        if kwargs.get("zip_folder"):
+            cmd.append("--zip")
+        if text is not None:
+            cmd.extend(["--text", text])
+        else:
+            cmd.extend(str(p) for p in path_list)
+
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"croc exited with {proc.returncode}").strip()
+            total_bytes = len(text.encode("utf-8")) if text is not None else _adapters_croc_path_size(path_list)
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=use_code,
+                bytes_transferred=total_bytes if ok else 0,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "offline": bool(kwargs.get("offline"))},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=use_code,
+                duration_s=time.monotonic() - t0,
+                error="croc send timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=use_code,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if not self.is_available():
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="croc binary is not installed",
+            )
+        if not code:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="transfer code is required for croc receive",
+            )
+
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+
+        cmd: list[str] = ["croc", "--yes", "--no-update-check", "--out", str(out_path)]
+        if kwargs.get("overwrite"):
+            cmd.append("--overwrite")
+        elif kwargs.get("rename"):
+            cmd.append("--rename")
+        if kwargs.get("offline"):
+            cmd.append("--local")
+        relay = kwargs.get("relay")
+        if relay:
+            cmd.extend(["--relay", str(relay)])
+
+        env = os.environ.copy()
+        if self.uses_env_secret():
+            env["CROC_SECRET"] = code
+        else:
+            cmd.append(code)
+
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"croc exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=code,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "out_dir": str(out_path), "used_env_secret": self.uses_env_secret()},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error="croc receive timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+# ==========================================================================
+# adapters/wormhole.py
+# ==========================================================================
+
+def _adapters_wormhole_normalize_paths(paths: list[str | Path] | str | Path) -> list[Path]:
+    if isinstance(paths, (str, Path)):
+        return [Path(paths)]
+    return [Path(p) for p in paths]
+
+
+def _adapters_wormhole_path_size(paths: list[Path]) -> int:
+    total = 0
+    for p in paths:
+        if p.is_file():
+            total += p.stat().st_size
+        elif p.is_dir():
+            for child in p.rglob("*"):
+                if child.is_file():
+                    total += child.stat().st_size
+    return total
+
+
+class WormholeAdapter(EngineAdapter):
+    """Subprocess adapter wrapping ``wormhole`` (magic-wormhole)."""
+
+    name = "wormhole"
+    display_name = "Magic Wormhole"
+    kind = "transfer"
+    license_name = "MIT"
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.RELAY_FALLBACK,
+            Capability.LAN,
+            Capability.QR_HANDOFF,
+            Capability.INTEGRITY,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="SPAKE2 PAKE + NaCl SecretBox (XSalsa20-Poly1305)",
+            peer_auth="Single-use SPAKE2 key exchange over mailbox server; optional SAS (--verify)",
+            integrity="Poly1305 AEAD MAC + SHA-256 transit verification",
+            relay_visibility=(
+                "Mailbox and transit relays observe encrypted ciphertext only; "
+                "peer IPs are visible to transit relay if direct P2P fails"
+            ),
+            credential_model="Single-use short PAKE code (N-word-word)",
+            limitations=[
+                "Single-use code; no transfer resume after interruption",
+                "Multiple files are auto-archived into a temporary zip before sending",
+            ],
+        )
+
+    def is_available(self) -> bool:
+        return have("wormhole")
+
+    def version(self) -> str | None:
+        if not self.is_available():
+            return None
+        try:
+            proc = subprocess.run(
+                ["wormhole", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+            return lines[0].strip() if lines else "installed"
+        except Exception:
+            return "installed"
+
+    def probe_health(self) -> dict[str, Any]:
+        avail = self.is_available()
+        return {
+            "ok": avail,
+            "engine": self.name,
+            "version": self.version() if avail else None,
+        }
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if not self.is_available():
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="wormhole binary is not installed",
+            )
+
+        path_list = _adapters_wormhole_normalize_paths(paths) if paths else []
+        if text is None and not path_list:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="no paths or text provided to send",
+            )
+        for p in path_list:
+            if not p.exists():
+                return TransferResult(
+                    ok=False,
+                    engine=self.name,
+                    error=f"path not found: {p}",
+                )
+
+        use_code = code or gen_code("wormhole")
+        tmp_zip: str | None = None
+        t0 = time.monotonic()
+        try:
+            cmd: list[str] = ["wormhole", "send", "--hide-progress", "--code", use_code]
+            if text is not None:
+                cmd.extend(["--text", text])
+                total_bytes = len(text.encode("utf-8"))
+            elif len(path_list) > 1:
+                tmp_zip = make_zip([str(p) for p in path_list], name_hint=path_list[0].name)
+                cmd.append(tmp_zip)
+                total_bytes = _adapters_wormhole_path_size(path_list)
+            else:
+                cmd.append(str(path_list[0]))
+                total_bytes = _adapters_wormhole_path_size(path_list)
+
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"wormhole exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=use_code,
+                bytes_transferred=total_bytes if ok else 0,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "auto_zipped": tmp_zip is not None},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=use_code,
+                duration_s=time.monotonic() - t0,
+                error="wormhole send timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=use_code,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+        finally:
+            if tmp_zip and os.path.exists(tmp_zip):
+                try:
+                    os.unlink(tmp_zip)
+                except OSError:
+                    pass
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if not self.is_available():
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="wormhole binary is not installed",
+            )
+        if not code:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="transfer code is required for wormhole receive",
+            )
+
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        cmd: list[str] = [
+            "wormhole",
+            "receive",
+            "--accept-file",
+            "--hide-progress",
+            "-o",
+            str(out_path),
+            code,
+        ]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"wormhole exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=code,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "out_dir": str(out_path)},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error="wormhole receive timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+# ==========================================================================
+# adapters/fsend.py
+# ==========================================================================
+
+def _adapters_fsend_normalize_paths(paths: list[str | Path] | str | Path) -> list[Path]:
+    if isinstance(paths, (str, Path)):
+        return [Path(paths)]
+    return [Path(p) for p in paths]
+
+
+def _adapters_fsend_path_size(paths: list[Path]) -> int:
+    total = 0
+    for p in paths:
+        if p.is_file():
+            total += p.stat().st_size
+        elif p.is_dir():
+            for child in p.rglob("*"):
+                if child.is_file():
+                    total += child.stat().st_size
+    return total
+
+
+class FsendAdapter(EngineAdapter):
+    """Subprocess adapter for ``polius/fsend`` (QUIC/P2P successor to archived ``quic-send``)."""
+
+    name = "fsend"
+    display_name = "fsend (QUIC)"
+    kind = "transfer"
+    license_name = "MIT"
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.LAN,
+            Capability.QUIC,
+            Capability.PARALLELISM,
+            Capability.OFFLINE,
+            Capability.INTEGRITY,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="TLS 1.3 over QUIC",
+            peer_auth="Session code / ephemeral QUIC peer verification",
+            integrity="QUIC stream framing + file checksum verification",
+            relay_visibility="None (direct QUIC P2P without third-party relay by default)",
+            credential_model="Ephemeral session code",
+            limitations=[
+                "Requires direct UDP/QUIC reachability (or port forwarding) across NATs",
+                "Replaces archived maxomatic458/quic-send (which should not be used)",
+            ],
+        )
+
+    def has_archived_quic_send(self) -> bool:
+        """Return True if the archived ``quic-send`` binary is present on PATH."""
+        return have("quic-send")
+
+    def is_available(self) -> bool:
+        return have("fsend")
+
+    def version(self) -> str | None:
+        if not self.is_available():
+            return None
+        for flag in ("--version", "-V"):
+            try:
+                proc = subprocess.run(
+                    ["fsend", flag],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                txt = (proc.stdout or proc.stderr or "").strip().splitlines()
+                if txt and proc.returncode == 0:
+                    return txt[0].strip()
+            except Exception:
+                pass
+        return "installed"
+
+    def probe_health(self) -> dict[str, Any]:
+        avail = self.is_available()
+        archived_found = self.has_archived_quic_send()
+        warnings: list[str] = []
+        if archived_found:
+            warnings.append(
+                "Archived 'quic-send' (maxomatic458/quic-send) detected on PATH; "
+                "migrate to 'polius/fsend' (MIT)."
+            )
+        return {
+            "ok": avail,
+            "engine": self.name,
+            "version": self.version() if avail else None,
+            "archived_quic_send_detected": archived_found,
+            "warnings": warnings,
+        }
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if not self.is_available():
+            msg = "fsend binary is not installed (install polius/fsend)"
+            if self.has_archived_quic_send():
+                msg += "; archived 'quic-send' was found and is deprecated"
+            return TransferResult(ok=False, engine=self.name, error=msg)
+
+        if text is not None:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="fsend does not support raw text mode; pass a file path",
+            )
+
+        path_list = _adapters_fsend_normalize_paths(paths) if paths else []
+        if not path_list:
+            return TransferResult(ok=False, engine=self.name, error="no paths provided to send")
+        for p in path_list:
+            if not p.exists():
+                return TransferResult(ok=False, engine=self.name, error=f"path not found: {p}")
+
+        cmd = ["fsend", "send"]
+        if code:
+            cmd.extend(["--code", code])
+        cmd.extend(str(p) for p in path_list)
+
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"fsend exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=code or "",
+                bytes_transferred=_adapters_fsend_path_size(path_list) if ok else 0,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code or "",
+                duration_s=time.monotonic() - t0,
+                error="fsend send timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code or "",
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if not self.is_available():
+            msg = "fsend binary is not installed (install polius/fsend)"
+            if self.has_archived_quic_send():
+                msg += "; archived 'quic-send' was found and is deprecated"
+            return TransferResult(ok=False, engine=self.name, error=msg)
+        if not code:
+            return TransferResult(ok=False, engine=self.name, error="transfer code is required for fsend receive")
+
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        cmd = ["fsend", "receive", "--out", str(out_path), code]
+
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"fsend exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=code,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "out_dir": str(out_path)},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error="fsend receive timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+# ==========================================================================
+# adapters/lightning.py
+# ==========================================================================
+
+def _adapters_lightning_normalize_paths(paths: list[str | Path] | str | Path) -> list[Path]:
+    if isinstance(paths, (str, Path)):
+        return [Path(paths)]
+    return [Path(p) for p in paths]
+
+
+def _adapters_lightning_path_size(paths: list[Path]) -> int:
+    total = 0
+    for p in paths:
+        if p.is_file():
+            total += p.stat().st_size
+        elif p.is_dir():
+            for child in p.rglob("*"):
+                if child.is_file():
+                    total += child.stat().st_size
+    return total
+
+
+class LightningAdapter(EngineAdapter):
+    """Subprocess adapter for ``Kerim-Sabic/lightning-p2p`` (Rust/iroh QUIC + BLAKE3)."""
+
+    name = "lightning"
+    display_name = "Lightning P2P (iroh)"
+    kind = "transfer"
+    license_name = "Apache-2.0"
+
+    def _binary(self) -> str | None:
+        for candidate in ("lightning-p2p", "lightning"):
+            if have(candidate):
+                return candidate
+        return None
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.RELAY_FALLBACK,
+            Capability.LAN,
+            Capability.QUIC,
+            Capability.CHUNKING,
+            Capability.PARALLELISM,
+            Capability.INTEGRITY,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="TLS 1.3 over QUIC (iroh transport)",
+            peer_auth="Ed25519 NodeId + iroh ticket verification",
+            integrity="BLAKE3 verified streaming (iroh-blobs / bao)",
+            relay_visibility=(
+                "iroh DERP/relay servers observe encrypted QUIC packets only when "
+                "direct hole-punching falls back to relay"
+            ),
+            credential_model="Ephemeral iroh blob ticket / session code",
+            limitations=[
+                "Requires external lightning-p2p binary",
+                "Relay fallback depends on reachable iroh relay nodes",
+            ],
+        )
+
+    def is_available(self) -> bool:
+        return self._binary() is not None
+
+    def version(self) -> str | None:
+        binary = self._binary()
+        if not binary:
+            return None
+        try:
+            proc = subprocess.run(
+                [binary, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+            return lines[0].strip() if lines else "installed"
+        except Exception:
+            return "installed"
+
+    def probe_health(self) -> dict[str, Any]:
+        binary = self._binary()
+        return {
+            "ok": binary is not None,
+            "engine": self.name,
+            "binary": binary,
+            "version": self.version() if binary else None,
+        }
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        binary = self._binary()
+        if not binary:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="lightning-p2p binary is not installed",
+            )
+        if text is not None:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="lightning-p2p does not support raw text mode; pass a file path",
+            )
+
+        path_list = _adapters_lightning_normalize_paths(paths) if paths else []
+        if not path_list:
+            return TransferResult(ok=False, engine=self.name, error="no paths provided to send")
+        for p in path_list:
+            if not p.exists():
+                return TransferResult(ok=False, engine=self.name, error=f"path not found: {p}")
+
+        cmd = [binary, "send", *(str(p) for p in path_list)]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"{binary} exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=code or "",
+                bytes_transferred=_adapters_lightning_path_size(path_list) if ok else 0,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "binary": binary},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                duration_s=time.monotonic() - t0,
+                error="lightning-p2p send timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        binary = self._binary()
+        if not binary:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="lightning-p2p binary is not installed",
+            )
+        if not code:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="ticket/code is required for lightning-p2p receive",
+            )
+
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        cmd = [binary, "receive", code, "--out", str(out_path)]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=bool(kwargs.get("capture_output", False)),
+                text=True,
+                timeout=timeout,
+            )
+            dt = time.monotonic() - t0
+            ok = proc.returncode == 0
+            err = "" if ok else (proc.stderr or proc.stdout or f"{binary} exited with {proc.returncode}").strip()
+            return TransferResult(
+                ok=ok,
+                engine=self.name,
+                code=code,
+                duration_s=dt,
+                error=err,
+                metadata={"returncode": proc.returncode, "out_dir": str(out_path), "binary": binary},
+            )
+        except subprocess.TimeoutExpired:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error="lightning-p2p receive timed out",
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=code,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+# ==========================================================================
+# adapters/localsend.py
+# ==========================================================================
+
+LOCALSEND_MULTICAST_GROUP = "224.0.0.167"
+LOCALSEND_DEFAULT_PORT = 53317
+_STREAM_CHUNK = 65536
+
+
+def _default_alias() -> str:
+    return platform.node() or "wormcroc"
+
+
+def _default_fingerprint() -> str:
+    seed = f"{platform.node()}-{os.getpid()}-{secrets.token_hex(8)}".encode("utf-8")
+    return hashlib.sha256(seed).hexdigest()
+
+
+def _device_info(
+    alias: str,
+    fingerprint: str,
+    port: int = LOCALSEND_DEFAULT_PORT,
+    protocol: str = "http",
+) -> dict[str, Any]:
+    return {
+        "alias": alias,
+        "version": "2.0",
+        "deviceModel": platform.machine() or "python",
+        "deviceType": "headless",
+        "fingerprint": fingerprint,
+        "port": port,
+        "protocol": protocol,
+        "download": False,
+    }
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_STREAM_CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def _safe_dest_path(out_dir: Path, raw_name: str, overwrite: bool = False) -> Path:
+    """Resolve a safe destination path inside *out_dir*, blocking path traversal."""
+    if "\x00" in raw_name or raw_name.startswith(("/", "\\")):
+        raise ValueError(f"path traversal blocked: {raw_name!r}")
+    cleaned = raw_name.replace("\\", "/")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or ".." in parts:
+        raise ValueError(f"path traversal blocked: {raw_name!r}")
+    base = parts[-1]
+    if not base or base in (".", ".."):
+        raise ValueError(f"invalid filename in upload metadata: {raw_name!r}")
+    root = out_dir.resolve()
+    candidate = (root / base).resolve()
+    if candidate.parent != root:
+        raise ValueError(f"path traversal blocked: {raw_name!r}")
+    if not overwrite and candidate.exists():
+        stem = candidate.stem
+        suffix = candidate.suffix
+        idx = 1
+        while True:
+            alt = root / f"{stem} ({idx}){suffix}"
+            if not alt.exists():
+                return alt
+            idx += 1
+    return candidate
+
+
+@dataclass
+class _UploadSession:
+    session_id: str
+    files: dict[str, dict[str, Any]]
+    tokens: dict[str, str]
+    created_at: float = field(default_factory=time.monotonic)
+
+
+class _LocalSendState:
+    """Thread-safe session and peer state for the LocalSend v2 HTTP server."""
+
+    def __init__(
+        self,
+        out_dir: Path,
+        alias: str,
+        fingerprint: str,
+        port: int,
+        overwrite: bool = False,
+        max_files: int | None = None,
+    ) -> None:
+        self.out_dir = out_dir
+        self.alias = alias
+        self.fingerprint = fingerprint
+        self.port = port
+        self.overwrite = overwrite
+        self.max_files = max_files
+        self.lock = threading.Lock()
+        self.sessions: dict[str, _UploadSession] = {}
+        self.peers: dict[str, dict[str, Any]] = {}
+        self.received_files: list[dict[str, Any]] = []
+        self.done_event = threading.Event()
+
+
+def _make_handler(state: _LocalSendState) -> type[BaseHTTPRequestHandler]:
+    class LocalSendV2Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any] | None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None
+            if length <= 0 or length > 8 * 1024 * 1024:
+                return None
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/localsend/v2/info":
+                self._send_json(200, _device_info(state.alias, state.fingerprint, state.port))
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/localsend/v2/register":
+                payload = self._read_json()
+                if payload is None:
+                    self._send_json(400, {"error": "invalid json"})
+                    return
+                fp = str(payload.get("fingerprint") or "")
+                if fp:
+                    with state.lock:
+                        state.peers[fp] = payload
+                self._send_json(200, _device_info(state.alias, state.fingerprint, state.port))
+                return
+
+            if parsed.path == "/api/localsend/v2/prepare-upload":
+                payload = self._read_json()
+                if payload is None:
+                    self._send_json(400, {"error": "invalid json"})
+                    return
+                files = payload.get("files")
+                if not isinstance(files, dict) or not files:
+                    self._send_json(400, {"error": "missing files map"})
+                    return
+                session_id = secrets.token_urlsafe(16)
+                tokens: dict[str, str] = {}
+                clean_files: dict[str, dict[str, Any]] = {}
+                for fid, meta in files.items():
+                    if not isinstance(meta, dict) or not meta.get("fileName"):
+                        self._send_json(400, {"error": f"invalid metadata for file {fid}"})
+                        return
+                    tokens[str(fid)] = secrets.token_urlsafe(24)
+                    clean_files[str(fid)] = meta
+                with state.lock:
+                    state.sessions[session_id] = _UploadSession(
+                        session_id=session_id,
+                        files=clean_files,
+                        tokens=tokens,
+                    )
+                self._send_json(200, {"sessionId": session_id, "files": tokens})
+                return
+
+            if parsed.path == "/api/localsend/v2/upload":
+                qs = urllib.parse.parse_qs(parsed.query)
+                session_id = (qs.get("sessionId") or [""])[0]
+                file_id = (qs.get("fileId") or [""])[0]
+                token = (qs.get("token") or [""])[0]
+                if not session_id or not file_id or not token:
+                    self._send_json(400, {"error": "missing sessionId, fileId, or token"})
+                    return
+
+                with state.lock:
+                    sess = state.sessions.get(session_id)
+                    expected_tok = sess.tokens.get(file_id) if sess else None
+                    meta = sess.files.get(file_id) if sess else None
+
+                if not sess or not expected_tok or not meta or not hmac.compare_digest(expected_tok, token):
+                    self._send_json(403, {"error": "invalid session or token"})
+                    return
+
+                try:
+                    content_len = int(self.headers.get("Content-Length", "-1"))
+                except ValueError:
+                    content_len = -1
+                if content_len < 0:
+                    self._send_json(411, {"error": "Content-Length required"})
+                    return
+
+                state.out_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    dest = _safe_dest_path(
+                        state.out_dir,
+                        str(meta["fileName"]),
+                        overwrite=state.overwrite,
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+
+                part_path = state.out_dir / f".localsend-{secrets.token_hex(8)}.part"
+                hasher = hashlib.sha256()
+                remaining = content_len
+                received_bytes = 0
+                try:
+                    with part_path.open("wb") as fh:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(_STREAM_CHUNK, remaining))
+                            if not chunk:
+                                raise EOFError("unexpected EOF during upload")
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            remaining -= len(chunk)
+                            received_bytes += len(chunk)
+                except Exception as exc:
+                    part_path.unlink(missing_ok=True)
+                    self._send_json(400, {"error": f"upload stream failed: {exc}"})
+                    return
+
+                actual_sha = hasher.hexdigest()
+                expected_sha = str(meta.get("sha256") or "").lower().strip()
+                if expected_sha and not hmac.compare_digest(actual_sha, expected_sha):
+                    part_path.unlink(missing_ok=True)
+                    self._send_json(
+                        409,
+                        {"error": "sha256 mismatch", "expected": expected_sha, "actual": actual_sha},
+                    )
+                    return
+
+                os.replace(part_path, dest)
+                with state.lock:
+                    state.received_files.append(
+                        {
+                            "file_id": file_id,
+                            "path": str(dest),
+                            "name": dest.name,
+                            "size": received_bytes,
+                            "sha256": actual_sha,
+                        }
+                    )
+                    if state.max_files is not None and len(state.received_files) >= state.max_files:
+                        state.done_event.set()
+                self._send_json(200, {"ok": True, "sha256": actual_sha, "bytes": received_bytes})
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+    return LocalSendV2Handler
+
+
+class LocalSendServer:
+    """Running LocalSend v2 HTTP receiver server handle."""
+
+    def __init__(self, httpd: ThreadingHTTPServer, thread: threading.Thread, state: _LocalSendState) -> None:
+        self._httpd = httpd
+        self._thread = thread
+        self._state = state
+        self.host, self.port = httpd.server_address[:2]
+        self._state.port = self.port
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    @property
+    def received_files(self) -> list[dict[str, Any]]:
+        with self._state.lock:
+            return list(self._state.received_files)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait until ``max_files`` have been received or *timeout* expires."""
+        return self._state.done_event.wait(timeout=timeout)
+
+    def stop(self) -> None:
+        """Shut down the HTTP server and join its thread."""
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=3.0)
+
+    def __enter__(self) -> "LocalSendServer":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop()
+
+
+def start_receive_server(
+    out_dir: str | Path = ".",
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    alias: str | None = None,
+    fingerprint: str | None = None,
+    overwrite: bool = False,
+    max_files: int | None = None,
+) -> LocalSendServer:
+    """Start a background LocalSend v2 HTTP receiver server."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    state = _LocalSendState(
+        out_dir=out_path,
+        alias=alias or _default_alias(),
+        fingerprint=fingerprint or _default_fingerprint(),
+        port=port,
+        overwrite=overwrite,
+        max_files=max_files,
+    )
+    handler_cls = _make_handler(state)
+    httpd = ThreadingHTTPServer((host, port), handler_cls)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="localsend-v2-server")
+    thread.start()
+    return LocalSendServer(httpd, thread, state)
+
+
+def serve_receive(
+    out_dir: str | Path = ".",
+    *,
+    host: str = "0.0.0.0",
+    port: int = LOCALSEND_DEFAULT_PORT,
+    alias: str | None = None,
+    fingerprint: str | None = None,
+    overwrite: bool = False,
+    max_files: int | None = None,
+    timeout: float | None = None,
+    blocking: bool = True,
+) -> LocalSendServer:
+    """Start a LocalSend v2 receiver server and optionally block until complete."""
+    srv = start_receive_server(
+        out_dir=out_dir,
+        host=host,
+        port=port,
+        alias=alias,
+        fingerprint=fingerprint,
+        overwrite=overwrite,
+        max_files=max_files,
+    )
+    if blocking:
+        try:
+            srv.wait(timeout=timeout)
+        finally:
+            srv.stop()
+    return srv
+
+
+def announce_multicast(
+    *,
+    alias: str | None = None,
+    fingerprint: str | None = None,
+    port: int = LOCALSEND_DEFAULT_PORT,
+    multicast_group: str = LOCALSEND_MULTICAST_GROUP,
+) -> bool:
+    """Send a LocalSend v2 UDP multicast announcement packet."""
+    payload = _device_info(
+        alias=alias or _default_alias(),
+        fingerprint=fingerprint or _default_fingerprint(),
+        port=port,
+    )
+    payload["announce"] = True
+    data = json.dumps(payload).encode("utf-8")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        sock.sendto(data, (multicast_group, LOCALSEND_DEFAULT_PORT))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def discover_peers(
+    timeout: float = 1.5,
+    *,
+    multicast_group: str = LOCALSEND_MULTICAST_GROUP,
+    port: int = LOCALSEND_DEFAULT_PORT,
+) -> list[dict[str, Any]]:
+    """Discover LocalSend v2 peers via UDP multicast ``224.0.0.167:53317``."""
+    peers: dict[str, dict[str, Any]] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        sock.bind(("", port))
+        mreq = struct.pack("4s4s", socket.inet_aton(multicast_group), socket.inet_aton("0.0.0.0"))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        sock.settimeout(0.25)
+        announce_multicast(port=port, multicast_group=multicast_group)
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                raw, addr = sock.recvfrom(8192)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                info = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(info, dict) or not info.get("fingerprint"):
+                continue
+            fp = str(info["fingerprint"])
+            info["host"] = addr[0]
+            peers[fp] = info
+    except OSError:
+        return []
+    finally:
+        sock.close()
+    return list(peers.values())
+
+
+class LocalSendAdapter(EngineAdapter):
+    """Genuine native Python LocalSend Protocol v2 adapter (no external binaries)."""
+
+    name = "localsend"
+    display_name = "LocalSend v2 (Native)"
+    kind = "transfer"
+    license_name = "MIT"
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.LAN,
+            Capability.MULTI_RECIPIENT,
+            Capability.OFFLINE,
+            Capability.INTEGRITY,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="Optional HTTPS/TLS (plain HTTP on trusted LAN/loopback when TLS is off)",
+            peer_auth="Device fingerprint + per-session token handshake",
+            integrity="SHA-256 digest verification per uploaded file",
+            relay_visibility="None (direct LAN / loopback only; zero relay servers)",
+            credential_model="Ephemeral sessionId and per-file upload token",
+            limitations=[
+                "LAN/loopback only (no internet NAT traversal)",
+                "Plain HTTP mode is unencrypted and should only be used on trusted local networks",
+            ],
+        )
+
+    def is_available(self) -> bool:
+        return True
+
+    def version(self) -> str | None:
+        return "localsend-v2-native"
+
+    def probe_health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "engine": self.name,
+            "version": self.version(),
+            "protocol": "localsend/v2",
+            "multicast": f"{LOCALSEND_MULTICAST_GROUP}:{LOCALSEND_DEFAULT_PORT}",
+        }
+
+    def _post_json(
+        self,
+        host: str,
+        port: int,
+        path: str,
+        payload: dict[str, Any],
+        timeout: float = 10.0,
+    ) -> tuple[int, dict[str, Any]]:
+        body = json.dumps(payload).encode("utf-8")
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            return resp.status, data if isinstance(data, dict) else {}
+        finally:
+            conn.close()
+
+    def register(
+        self,
+        host: str,
+        port: int = LOCALSEND_DEFAULT_PORT,
+        *,
+        alias: str | None = None,
+        fingerprint: str | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Register this instance with a LocalSend v2 peer."""
+        info = _device_info(alias or _default_alias(), fingerprint or _default_fingerprint(), port)
+        status, data = self._post_json(host, port, "/api/localsend/v2/register", info, timeout=timeout)
+        if status != 200:
+            raise RuntimeError(f"register failed ({status}): {data}")
+        return data
+
+    def prepare_upload(
+        self,
+        host: str,
+        port: int,
+        files_meta: dict[str, dict[str, Any]],
+        *,
+        alias: str | None = None,
+        fingerprint: str | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Negotiate a LocalSend v2 upload session and per-file tokens."""
+        payload = {
+            "info": _device_info(alias or _default_alias(), fingerprint or _default_fingerprint(), port),
+            "files": files_meta,
+        }
+        status, data = self._post_json(host, port, "/api/localsend/v2/prepare-upload", payload, timeout=timeout)
+        if status != 200:
+            raise RuntimeError(f"prepare-upload failed ({status}): {data}")
+        return data
+
+    def upload_file(
+        self,
+        host: str,
+        port: int,
+        session_id: str,
+        file_id: str,
+        token: str,
+        file_path: Path,
+        file_size: int,
+        *,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Stream a single file to ``POST /api/localsend/v2/upload`` without buffering in RAM."""
+        qs = urllib.parse.urlencode({"sessionId": session_id, "fileId": file_id, "token": token})
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.putrequest("POST", f"/api/localsend/v2/upload?{qs}")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(file_size))
+            conn.endheaders()
+            with file_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+            resp = conn.getresponse()
+            raw = resp.read()
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            if resp.status != 200:
+                raise RuntimeError(f"upload failed ({resp.status}): {data}")
+            return data if isinstance(data, dict) else {}
+        finally:
+            conn.close()
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        if text is not None:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error="LocalSend v2 adapter requires file paths",
+            )
+
+        raw_paths = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
+        files: list[Path] = []
+        for p in raw_paths:
+            if not p.exists():
+                return TransferResult(ok=False, engine=self.name, error=f"path not found: {p}")
+            if p.is_file():
+                files.append(p)
+            elif p.is_dir():
+                files.extend(child for child in sorted(p.rglob("*")) if child.is_file())
+        if not files:
+            return TransferResult(ok=False, engine=self.name, error="no files to send")
+
+        target_host = str(kwargs.get("target_host") or "127.0.0.1")
+        target_port = int(kwargs.get("target_port") or LOCALSEND_DEFAULT_PORT)
+        if code and ":" in code and not kwargs.get("target_host"):
+            h, _, p_str = code.rpartition(":")
+            if h and p_str.isdigit():
+                target_host = h
+                target_port = int(p_str)
+
+        t0 = time.monotonic()
+        req_timeout = float(timeout) if timeout is not None else 30.0
+        try:
+            files_meta: dict[str, dict[str, Any]] = {}
+            file_map: dict[str, tuple[Path, int, str]] = {}
+            for idx, fp in enumerate(files):
+                fid = f"f{idx}"
+                sha, size = _sha256_file(fp)
+                mime, _ = mimetypes.guess_type(fp.name)
+                files_meta[fid] = {
+                    "id": fid,
+                    "fileName": fp.name,
+                    "size": size,
+                    "fileType": mime or "application/octet-stream",
+                    "sha256": sha,
+                }
+                file_map[fid] = (fp, size, sha)
+
+            prep = self.prepare_upload(
+                target_host,
+                target_port,
+                files_meta,
+                alias=kwargs.get("alias"),
+                fingerprint=kwargs.get("fingerprint"),
+                timeout=req_timeout,
+            )
+            session_id = str(prep["sessionId"])
+            tokens = prep["files"]
+
+            total_bytes = 0
+            for fid, (fp, size, _sha) in file_map.items():
+                tok = str(tokens[fid])
+                self.upload_file(
+                    target_host,
+                    target_port,
+                    session_id,
+                    fid,
+                    tok,
+                    fp,
+                    size,
+                    timeout=req_timeout,
+                )
+                total_bytes += size
+
+            return TransferResult(
+                ok=True,
+                engine=self.name,
+                code=f"{target_host}:{target_port}",
+                bytes_transferred=total_bytes,
+                duration_s=time.monotonic() - t0,
+                metadata={
+                    "session_id": session_id,
+                    "files_sent": len(file_map),
+                    "target": f"{target_host}:{target_port}",
+                },
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                code=f"{target_host}:{target_port}",
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        host = str(kwargs.get("host") or "0.0.0.0")
+        port = int(kwargs.get("port") or LOCALSEND_DEFAULT_PORT)
+        max_files = kwargs.get("max_files")
+        overwrite = bool(kwargs.get("overwrite", False))
+        t0 = time.monotonic()
+        try:
+            srv = serve_receive(
+                out_dir=out_dir,
+                host=host,
+                port=port,
+                alias=kwargs.get("alias"),
+                fingerprint=kwargs.get("fingerprint"),
+                overwrite=overwrite,
+                max_files=max_files,
+                timeout=timeout,
+                blocking=True,
+            )
+            received = srv.received_files
+            total_bytes = sum(int(f.get("size", 0)) for f in received)
+            return TransferResult(
+                ok=len(received) > 0,
+                engine=self.name,
+                code=f"{host}:{srv.port}",
+                bytes_transferred=total_bytes,
+                duration_s=time.monotonic() - t0,
+                error="" if received else "no files received before timeout",
+                metadata={"received_files": received},
+            )
+        except Exception as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+            )
+
+# ==========================================================================
+# adapters/syncthing.py
+# ==========================================================================
+
+DEFAULT_SYNCTHING_URL = "http://127.0.0.1:8384"
+
+
+class SyncthingAdapter(EngineAdapter):
+    """Persistent synchronization service adapter (``kind='sync'``).
+
+    Never advertised as a one-shot transfer engine.
+    """
+
+    name = "syncthing"
+    display_name = "Syncthing (Sync Service)"
+    kind = "sync"
+    license_name = "MPL-2.0"
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.RELAY_FALLBACK,
+            Capability.LAN,
+            Capability.QUIC,
+            Capability.RESUME,
+            Capability.CHUNKING,
+            Capability.PARALLELISM,
+            Capability.OFFLINE,
+            Capability.INTEGRITY,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="TLS 1.3 (Block Exchange Protocol)",
+            peer_auth="Mutual TLS with explicit Device ID pairing",
+            integrity="SHA-256 per-block verification",
+            relay_visibility="Syncthing relays observe TLS-encrypted BEP frames only",
+            credential_model="Long-lived mutual Device ID trust + local REST API key",
+            limitations=[
+                "Persistent continuous folder sync daemon, not a one-shot transfer engine",
+                "Local REST API requires X-API-Key when authentication is enabled",
+            ],
+        )
+
+    def is_available(self) -> bool:
+        return have("syncthing")
+
+    def version(self) -> str | None:
+        if not self.is_available():
+            return None
+        try:
+            proc = subprocess.run(
+                ["syncthing", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+            return lines[0].strip() if lines else "installed"
+        except Exception:
+            return "installed"
+
+    def _api_base(self, api_url: str | None = None) -> str:
+        raw = api_url or os.environ.get("WORMCROC_SYNCTHING_URL") or DEFAULT_SYNCTHING_URL
+        return raw.rstrip("/")
+
+    def _api_key(self, api_key: str | None = None) -> str:
+        return api_key if api_key is not None else os.environ.get("WORMCROC_SYNCTHING_API_KEY", "")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        api_url: str | None = None,
+        api_key: str | None = None,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 5.0,
+    ) -> Any:
+        url = self._api_base(api_url) + path
+        headers: dict[str, str] = {}
+        key = self._api_key(api_key)
+        if key:
+            headers["X-API-Key"] = key
+        data: bytes | None = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if not raw:
+                return {}
+            return json.loads(raw.decode("utf-8"))
+
+    def probe_health(self, api_url: str | None = None, api_key: str | None = None) -> dict[str, Any]:
+        avail = self.is_available()
+        daemon_running = False
+        err = ""
+        try:
+            ping = self._request("GET", "/rest/system/ping", api_url=api_url, api_key=api_key, timeout=2.0)
+            daemon_running = isinstance(ping, dict) and ping.get("ping") == "pong"
+        except Exception as exc:
+            err = str(exc)
+        return {
+            "ok": avail or daemon_running,
+            "engine": self.name,
+            "kind": self.kind,
+            "version": self.version() if avail else None,
+            "api_url": self._api_base(api_url),
+            "daemon_running": daemon_running,
+            "error": err,
+        }
+
+    def status(self, *, api_url: str | None = None, api_key: str | None = None) -> dict[str, Any]:
+        """Return Syncthing system status from ``/rest/system/status``."""
+        res = self._request("GET", "/rest/system/status", api_url=api_url, api_key=api_key)
+        return res if isinstance(res, dict) else {"raw": res}
+
+    def folders(self, *, api_url: str | None = None, api_key: str | None = None) -> list[dict[str, Any]]:
+        """Return configured Syncthing folders from ``/rest/config/folders``."""
+        res = self._request("GET", "/rest/config/folders", api_url=api_url, api_key=api_key)
+        return res if isinstance(res, list) else []
+
+    def _set_folder_paused(
+        self,
+        folder_id: str,
+        paused: bool,
+        *,
+        api_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        if not folder_id:
+            raise ValueError("folder_id is required")
+        path = f"/rest/config/folders/{urllib.request.quote(folder_id, safe='')}"
+        res = self._request(
+            "PATCH",
+            path,
+            api_url=api_url,
+            api_key=api_key,
+            payload={"paused": paused},
+        )
+        return {"folder_id": folder_id, "paused": paused, "response": res}
+
+    def pause_folder(
+        self,
+        folder_id: str,
+        *,
+        api_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Pause synchronization for *folder_id*."""
+        return self._set_folder_paused(folder_id, True, api_url=api_url, api_key=api_key)
+
+    def resume_folder(
+        self,
+        folder_id: str,
+        *,
+        api_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Resume synchronization for *folder_id*."""
+        return self._set_folder_paused(folder_id, False, api_url=api_url, api_key=api_key)
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        return TransferResult(
+            ok=False,
+            engine=self.name,
+            error=(
+                "Syncthing is a persistent sync service (kind='sync'), not a one-shot transfer engine; "
+                "use status/folders/pause_folder/resume_folder."
+            ),
+        )
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        return TransferResult(
+            ok=False,
+            engine=self.name,
+            error=(
+                "Syncthing is a persistent sync service (kind='sync'), not a one-shot transfer engine; "
+                "use status/folders/pause_folder/resume_folder."
+            ),
+        )
+
+# ==========================================================================
+# adapters/filepizza.py
+# ==========================================================================
+
+DEFAULT_FILEPIZZA_URL = "http://127.0.0.1:3000"
+
+
+class FilePizzaAdapter(EngineAdapter):
+    """Optional browser-based WebRTC gateway adapter (``kind='gateway'``)."""
+
+    name = "filepizza"
+    display_name = "FilePizza v2 (WebRTC Gateway)"
+    kind = "gateway"
+    license_name = "BSD-3-Clause"
+
+    def capabilities(self) -> set[Capability]:
+        return {
+            Capability.DIRECT_P2P,
+            Capability.BROWSER_RECEIVE,
+            Capability.QR_HANDOFF,
+            Capability.MULTI_RECIPIENT,
+            Capability.CHUNKING,
+        }
+
+    def security_contract(self) -> SecurityContract:
+        return SecurityContract(
+            encryption="WebRTC DTLS-SRTP",
+            peer_auth="Ephemeral room URL and optional room password",
+            integrity="SCTP/DTLS transport integrity",
+            relay_visibility=(
+                "Signaling server observes SDP/ICE metadata; TURN relay observes "
+                "DTLS-encrypted traffic if direct ICE fails"
+            ),
+            credential_model="Ephemeral browser room link",
+            limitations=[
+                "Requires browser session and WebRTC signaling server",
+                "Sender browser tab must remain open while recipients download",
+            ],
+        )
+
+    def gateway_url(self, url: str | None = None) -> str:
+        raw = url or os.environ.get("WORMCROC_FILEPIZZA_URL") or DEFAULT_FILEPIZZA_URL
+        return raw.rstrip("/")
+
+    def _default_compose_file(self) -> Path:
+        return Path(__file__).resolve().parents[2] / "deploy" / "filepizza" / "docker-compose.yml"
+
+    def is_available(self) -> bool:
+        probe = self.probe_health()
+        return bool(probe.get("gateway_reachable") or probe.get("docker_available"))
+
+    def version(self) -> str | None:
+        return "filepizza-v2-gateway" if self.is_available() else None
+
+    def probe_health(self, url: str | None = None) -> dict[str, Any]:
+        target = self.gateway_url(url)
+        reachable = False
+        status_code = 0
+        err = ""
+        try:
+            req = urllib.request.Request(target, method="GET")
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                status_code = int(getattr(resp, "status", 200))
+                reachable = 200 <= status_code < 400
+        except Exception as exc:
+            err = str(exc)
+
+        docker_ok = have("docker")
+        compose_path = self._default_compose_file()
+        return {
+            "ok": reachable or docker_ok,
+            "engine": self.name,
+            "kind": self.kind,
+            "url": target,
+            "gateway_reachable": reachable,
+            "status_code": status_code,
+            "docker_available": docker_ok,
+            "compose_file": str(compose_path),
+            "compose_exists": compose_path.is_file(),
+            "error": err,
+        }
+
+    def compose_up(self, compose_file: str | Path | None = None, detach: bool = True) -> dict[str, Any]:
+        """Start the optional FilePizza Docker Compose stack."""
+        if not have("docker"):
+            return {"ok": False, "error": "docker is not installed"}
+        cf = Path(compose_file) if compose_file else self._default_compose_file()
+        if not cf.is_file():
+            return {"ok": False, "error": f"compose file not found: {cf}"}
+        cmd = ["docker", "compose", "-f", str(cf), "up"]
+        if detach:
+            cmd.append("-d")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    def compose_down(self, compose_file: str | Path | None = None) -> dict[str, Any]:
+        """Stop the optional FilePizza Docker Compose stack."""
+        if not have("docker"):
+            return {"ok": False, "error": "docker is not installed"}
+        cf = Path(compose_file) if compose_file else self._default_compose_file()
+        if not cf.is_file():
+            return {"ok": False, "error": f"compose file not found: {cf}"}
+        proc = subprocess.run(
+            ["docker", "compose", "-f", str(cf), "down"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    def compose_status(self, compose_file: str | Path | None = None) -> dict[str, Any]:
+        """Return ``docker compose ps`` status for the FilePizza stack."""
+        if not have("docker"):
+            return {"ok": False, "error": "docker is not installed"}
+        cf = Path(compose_file) if compose_file else self._default_compose_file()
+        if not cf.is_file():
+            return {"ok": False, "error": f"compose file not found: {cf}"}
+        proc = subprocess.run(
+            ["docker", "compose", "-f", str(cf), "ps"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    def send(
+        self,
+        paths: list[str | Path] | str | Path,
+        *,
+        code: str | None = None,
+        text: str | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        url = self.gateway_url(kwargs.get("url"))
+        health = self.probe_health(url)
+        if not health.get("gateway_reachable"):
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error=f"FilePizza gateway is not reachable at {url}; start it with compose_up() or open a browser",
+                metadata=health,
+            )
+        return TransferResult(
+            ok=True,
+            engine=self.name,
+            code=url,
+            metadata={"gateway_url": url, "browser_required": True},
+        )
+
+    def receive(
+        self,
+        code: str = "",
+        *,
+        out_dir: str | Path = ".",
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> TransferResult:
+        target = code or self.gateway_url(kwargs.get("url"))
+        return TransferResult(
+            ok=True,
+            engine=self.name,
+            code=target,
+            metadata={"gateway_url": target, "browser_required": True, "out_dir": str(out_dir)},
+        )
+
+# ==========================================================================
+# adapters/__init__.py
+# ==========================================================================
+
+__all__ = [
+    "AdapterKind",
+    "AdapterRegistry",
+    "Capability",
+    "CrocAdapter",
+    "EngineAdapter",
+    "FilePizzaAdapter",
+    "FsendAdapter",
+    "LightningAdapter",
+    "LocalSendAdapter",
+    "SecurityContract",
+    "SyncthingAdapter",
+    "TransferResult",
+    "WormholeAdapter",
+    "get_default_registry",
+]
+
+
+class AdapterRegistry:
+    """Discovers, registers, filters, and inspects WORMCROC 3.0 engine adapters."""
+
+    def __init__(self, *, autodiscover: bool = True) -> None:
+        self._adapters: dict[str, EngineAdapter] = {}
+        if autodiscover:
+            for adapter in (
+                LocalSendAdapter(),
+                LightningAdapter(),
+                FsendAdapter(),
+                CrocAdapter(),
+                WormholeAdapter(),
+                SyncthingAdapter(),
+                FilePizzaAdapter(),
+            ):
+                self.register(adapter)
+
+    def register(self, adapter: EngineAdapter) -> None:
+        """Register (or replace) an adapter instance by its ``name``."""
+        if not adapter.name:
+            raise ValueError("adapter.name must be non-empty")
+        self._adapters[adapter.name] = adapter
+
+    def get(self, name: str) -> EngineAdapter | None:
+        """Return the adapter named *name*, or None if not registered."""
+        return self._adapters.get(name)
+
+    def all(self) -> list[EngineAdapter]:
+        """Return all registered adapters."""
+        return list(self._adapters.values())
+
+    def by_kind(self, kind: AdapterKind) -> list[EngineAdapter]:
+        """Return all adapters matching *kind* (``transfer``, ``sync``, or ``gateway``)."""
+        return [a for a in self._adapters.values() if a.kind == kind]
+
+    def available(self, kind: AdapterKind | None = None) -> list[EngineAdapter]:
+        """Return currently available adapters, optionally filtered by *kind*."""
+        items = self.by_kind(kind) if kind is not None else self.all()
+        return [a for a in items if a.is_available()]
+
+    def transfer_engines(self, *, only_available: bool = True) -> list[EngineAdapter]:
+        """Return one-shot transfer engines (excludes ``sync`` and ``gateway`` adapters)."""
+        if only_available:
+            return self.available(kind="transfer")
+        return self.by_kind("transfer")
+
+    def capability_matrix(self, *, only_available: bool = False) -> list[dict[str, Any]]:
+        """Return structured capability and security contract rows for all adapters."""
+        adapters = self.available() if only_available else self.all()
+        return [a.to_dict() for a in adapters]
+
+    def format_capability_matrix(self, *, only_available: bool = False) -> str:
+        """Format the adapter capability matrix as a readable terminal table."""
+        rows = self.capability_matrix(only_available=only_available)
+        if not rows:
+            return "(no adapters registered)"
+        lines = [
+            f"{'ENGINE':<12} {'KIND':<9} {'AVAIL':<6} {'LICENSE':<12} {'CAPABILITIES'}",
+            "-" * 88,
+        ]
+        for row in rows:
+            avail = "yes" if row["available"] else "no"
+            caps = ", ".join(row["capabilities"])
+            lines.append(
+                f"{row['name']:<12} {row['kind']:<9} {avail:<6} {row['license']:<12} {caps}"
+            )
+        return "\n".join(lines)
+
+
+def get_default_registry() -> AdapterRegistry:
+    """Create and return an ``AdapterRegistry`` populated with all built-in adapters."""
+    return AdapterRegistry(autodiscover=True)
+
+# ==========================================================================
+# routing.py
+# ==========================================================================
+
+class RouteMode(str, Enum):
+    """Routing selection modes."""
+
+    AUTO = "auto"
+    MANUAL = "manual"
+    ADVANCED = "advanced"
+
+
+@dataclass
+class RouteDecision:
+    """Result of evaluating available transfer engines for a route."""
+
+    engine: str
+    reason: str
+    score: float
+    alternatives: list[dict[str, Any]] = field(default_factory=list)
+    multipath_supported: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return asdict(self)
+
+
+# Engine baseline metadata used when an AdapterRegistry is not supplied or partial.
+_ENGINE_PROFILES: dict[str, dict[str, Any]] = {
+    "localsend": {
+        "binary": None,  # Native Python LocalSend v2 implementation
+        "lan": True,
+        "direct_p2p": True,
+        "relay_fallback": False,
+        "offline": True,
+        "resume": False,
+        "quic": False,
+        "integrity": "sha256",
+        "base_score": 70.0,
+        "summary": "native Python LocalSend v2 (direct LAN HTTP, zero external binary)",
+    },
+    "lightning": {
+        "binary": "lightning-p2p",
+        "alt_binaries": ("lightning",),
+        "lan": True,
+        "direct_p2p": True,
+        "relay_fallback": True,
+        "offline": True,
+        "resume": False,
+        "quic": True,
+        "integrity": "blake3",
+        "base_score": 78.0,
+        "summary": "Lightning P2P (QUIC/iroh, BLAKE3 integrity, relay fallback)",
+    },
+    "fsend": {
+        "binary": "fsend",
+        "lan": True,
+        "direct_p2p": True,
+        "relay_fallback": False,
+        "offline": True,
+        "resume": False,
+        "quic": True,
+        "integrity": "quic-tls",
+        "base_score": 74.0,
+        "summary": "fsend (QUIC direct P2P transfer)",
+    },
+    "croc": {
+        "binary": "croc",
+        "lan": True,
+        "direct_p2p": True,
+        "relay_fallback": True,
+        "offline": True,  # Supports --local / LAN mode
+        "resume": True,
+        "quic": False,
+        "integrity": "pake-aes",
+        "base_score": 76.0,
+        "summary": "croc (relay/P2P, native folder & resume support)",
+    },
+    "wormhole": {
+        "binary": "wormhole",
+        "lan": False,
+        "direct_p2p": True,
+        "relay_fallback": True,
+        "offline": False,
+        "resume": False,
+        "quic": False,
+        "integrity": "pake-nacl",
+        "base_score": 68.0,
+        "summary": "magic-wormhole (PAKE/relay transfer)",
+    },
+}
+
+_EVALUATED_ENGINES = ("localsend", "lightning", "fsend", "croc", "wormhole")
+
+
+def _is_lan_or_loopback_host(host: str | None) -> bool:
+    """Return True if *host* is a loopback, private, link-local, or .local mDNS host."""
+    if not host:
+        return False
+    cleaned = host.strip()
+    if ":" in cleaned and not cleaned.startswith("["):
+        # host:port
+        cleaned = cleaned.rsplit(":", 1)[0]
+    cleaned = cleaned.strip("[]").lower()
+    if cleaned in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if cleaned.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _routing_probe_tcp(host: str, port: int, timeout: float = 0.8) -> bool:
+    """Perform a short-timeout TCP connect check."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _adapter_capabilities(adapter: Any) -> set[str]:
+    """Extract normalized lowercase capability names from an adapter object."""
+    caps_raw = getattr(adapter, "capabilities", None)
+    if callable(caps_raw):
+        try:
+            caps_raw = caps_raw()
+        except Exception:
+            caps_raw = ()
+    if not caps_raw:
+        return set()
+    out: set[str] = set()
+    for c in caps_raw:
+        val = getattr(c, "value", c)
+        out.add(str(val).strip().lower())
+    return out
+
+
+def _resolve_engine_state(
+    name: str,
+    registry: Any = None,
+) -> dict[str, Any]:
+    """Resolve availability and capabilities for *name* from *registry* or fallback."""
+    profile = dict(_ENGINE_PROFILES[name])
+    available = False
+    caps: set[str] = set()
+
+    adapter = None
+    if registry is not None:
+        if hasattr(registry, "get") and callable(registry.get):
+            try:
+                adapter = registry.get(name)
+            except Exception:
+                adapter = None
+        elif isinstance(registry, dict):
+            adapter = registry.get(name)
+
+    if adapter is not None:
+        is_avail = getattr(adapter, "is_available", None)
+        if callable(is_avail):
+            try:
+                available = bool(is_avail())
+            except Exception:
+                available = False
+        elif isinstance(adapter, dict):
+            available = bool(adapter.get("available", False))
+        caps = _adapter_capabilities(adapter)
+    else:
+        # Fallback discovery without requiring AdapterRegistry
+        if name == "localsend":
+            available = True
+        else:
+            bins = [profile["binary"]] + list(profile.get("alt_binaries", ()))
+            available = any(b and have(b) for b in bins)
+
+    if caps:
+        profile["lan"] = "lan" in caps or profile["lan"]
+        profile["direct_p2p"] = "direct_p2p" in caps or profile["direct_p2p"]
+        profile["relay_fallback"] = "relay_fallback" in caps or profile["relay_fallback"]
+        profile["offline"] = "offline" in caps or profile["offline"]
+        profile["resume"] = "resume" in caps or profile["resume"]
+        profile["quic"] = "quic" in caps or profile["quic"]
+
+    profile["name"] = name
+    profile["available"] = available
+    return profile
+
+
+def _extract_benchmark_mbps(cfg: dict[str, Any] | None) -> dict[str, float]:
+    """Extract measured per-engine throughput (Mbps) from *cfg* if provided."""
+    if not cfg or not isinstance(cfg, dict):
+        return {}
+    raw = cfg.get("benchmark_profiles") or cfg.get("benchmarks") or {}
+    out: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for eng, val in raw.items():
+            if isinstance(val, (int, float)) and val > 0:
+                out[str(eng)] = float(val)
+            elif isinstance(val, dict):
+                mbps = val.get("throughput_mbps") or val.get("loopback_mbps") or val.get("mbps")
+                if isinstance(mbps, (int, float)) and mbps > 0:
+                    out[str(eng)] = float(mbps)
+    return out
+
+
+class MultipathManager:
+    """Inspects OS network interfaces and reports bounded interface/multipath status."""
+
+    def __init__(self) -> None:
+        self._cached_interfaces: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _classify_interface(name: str, is_loopback: bool) -> str:
+        if is_loopback or name == "lo" or name.startswith("lo"):
+            return "loopback"
+        low = name.lower()
+        if low.startswith(("wl", "wlan", "wi-fi", "wifi", "airport")) or low == "en0":
+            return "wifi"
+        if low.startswith(("utun", "tun", "tap", "wg", "ppp", "ipsec")):
+            return "vpn"
+        if low.startswith(("en", "eth", "eno", "ens", "enp")):
+            return "ethernet"
+        return "other"
+
+    def _inspect_macos_ifconfig(self) -> list[dict[str, Any]]:
+        out = subprocess.run(
+            ["ifconfig"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if out.returncode != 0:
+            return []
+        interfaces: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        for line in out.stdout.splitlines():
+            m = re.match(r"^([A-Za-z0-9_.:-]+):\s+flags=\d+<([^>]*)>(?:.*\bmtu\s+(\d+))?", line)
+            if m:
+                if current is not None:
+                    interfaces.append(current)
+                name = m.group(1)
+                flags = set(m.group(2).split(","))
+                mtu = int(m.group(3)) if m.group(3) else None
+                is_up = "UP" in flags and "RUNNING" in flags
+                is_lo = "LOOPBACK" in flags or name.startswith("lo")
+                current = {
+                    "name": name,
+                    "up": is_up,
+                    "is_loopback": is_lo,
+                    "type": self._classify_interface(name, is_lo),
+                    "ipv4": [],
+                    "ipv6": [],
+                    "mtu": mtu,
+                    "healthy": False,
+                }
+                continue
+            if current is None:
+                continue
+            s = line.strip()
+            if s.startswith("inet "):
+                parts = s.split()
+                if len(parts) >= 2:
+                    current["ipv4"].append(parts[1])
+            elif s.startswith("inet6 "):
+                parts = s.split()
+                if len(parts) >= 2:
+                    addr = parts[1].split("%")[0]
+                    current["ipv6"].append(addr)
+        if current is not None:
+            interfaces.append(current)
+        for iface in interfaces:
+            iface["healthy"] = bool(iface["up"] and (iface["ipv4"] or iface["ipv6"]))
+        return interfaces
+
+    def _inspect_linux_ip(self) -> list[dict[str, Any]]:
+        out = subprocess.run(
+            ["ip", "-j", "addr"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            try:
+                data = json.loads(out.stdout)
+                interfaces: list[dict[str, Any]] = []
+                for item in data:
+                    name = str(item.get("ifname", ""))
+                    flags = set(item.get("flags", []))
+                    is_up = "UP" in flags and item.get("operstate", "").upper() in ("UP", "UNKNOWN")
+                    is_lo = "LOOPBACK" in flags or name == "lo"
+                    ipv4: list[str] = []
+                    ipv6: list[str] = []
+                    for addr_info in item.get("addr_info", []):
+                        fam = addr_info.get("family")
+                        local = addr_info.get("local")
+                        if fam == "inet" and local:
+                            ipv4.append(str(local))
+                        elif fam == "inet6" and local:
+                            ipv6.append(str(local))
+                    interfaces.append(
+                        {
+                            "name": name,
+                            "up": is_up,
+                            "is_loopback": is_lo,
+                            "type": self._classify_interface(name, is_lo),
+                            "ipv4": ipv4,
+                            "ipv6": ipv6,
+                            "mtu": item.get("mtu"),
+                            "healthy": bool(is_up and (ipv4 or ipv6)),
+                        }
+                    )
+                return interfaces
+            except Exception:
+                pass
+        return []
+
+    def _inspect_windows_netsh(self) -> list[dict[str, Any]]:
+        out = subprocess.run(
+            ["netsh", "interface", "ip", "show", "addresses"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if out.returncode != 0:
+            return []
+        interfaces: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        for line in out.stdout.splitlines():
+            m = re.match(r'^Configuration for interface "([^"]+)"', line.strip())
+            if m:
+                if current is not None:
+                    current["healthy"] = bool(current["ipv4"] or current["ipv6"])
+                    interfaces.append(current)
+                name = m.group(1)
+                is_lo = "loopback" in name.lower()
+                current = {
+                    "name": name,
+                    "up": True,
+                    "is_loopback": is_lo,
+                    "type": self._classify_interface(name, is_lo),
+                    "ipv4": [],
+                    "ipv6": [],
+                    "mtu": None,
+                    "healthy": False,
+                }
+                continue
+            if current is not None:
+                m_ip = re.search(r"IP Address:\s+([0-9.]+)", line)
+                if m_ip:
+                    current["ipv4"].append(m_ip.group(1))
+        if current is not None:
+            current["healthy"] = bool(current["ipv4"] or current["ipv6"])
+            interfaces.append(current)
+        return interfaces
+
+    def _inspect_socket_fallback(self) -> list[dict[str, Any]]:
+        interfaces: list[dict[str, Any]] = [
+            {
+                "name": "lo0" if sys.platform == "darwin" else "lo",
+                "up": True,
+                "is_loopback": True,
+                "type": "loopback",
+                "ipv4": ["127.0.0.1"],
+                "ipv6": ["::1"],
+                "mtu": 16384,
+                "healthy": True,
+            }
+        ]
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                local_ip = s.getsockname()[0]
+                if local_ip and local_ip != "127.0.0.1":
+                    interfaces.append(
+                        {
+                            "name": "default",
+                            "up": True,
+                            "is_loopback": False,
+                            "type": "other",
+                            "ipv4": [local_ip],
+                            "ipv6": [],
+                            "mtu": None,
+                            "healthy": True,
+                        }
+                    )
+            finally:
+                s.close()
+        except OSError:
+            pass
+        return interfaces
+
+    def inspect_interfaces(self) -> list[dict[str, Any]]:
+        """Inspect OS network interfaces and return their health metadata."""
+        interfaces: list[dict[str, Any]] = []
+        try:
+            if WINDOWS and have("netsh"):
+                interfaces = self._inspect_windows_netsh()
+            elif sys.platform == "darwin" and have("ifconfig"):
+                interfaces = self._inspect_macos_ifconfig()
+            elif have("ip"):
+                interfaces = self._inspect_linux_ip()
+            elif have("ifconfig"):
+                interfaces = self._inspect_macos_ifconfig()
+        except Exception:
+            interfaces = []
+
+        if not interfaces:
+            interfaces = self._inspect_socket_fallback()
+
+        self._cached_interfaces = interfaces
+        return interfaces
+
+    def active_interfaces(self, include_loopback: bool = False) -> list[dict[str, Any]]:
+        """Return only healthy interfaces."""
+        ifaces = self.inspect_interfaces()
+        return [
+            i
+            for i in ifaces
+            if i.get("healthy") and (include_loopback or not i.get("is_loopback"))
+        ]
+
+    def multipath_supported(self) -> bool:
+        """Honestly report whether native OS/protocol multipath is available.
+
+        Standard Python sockets and wrapped transfer engines (croc, magic-wormhole,
+        LocalSend v2 HTTP) do not expose simultaneous multi-interface MPTCP or
+        multipath-QUIC bonding. Returns False unless a native MPTCP kernel flag
+        is explicitly active and usable.
+        """
+        return False
+
+    def interface_health(self) -> dict[str, Any]:
+        """Return a structured summary of interface health and multipath capability."""
+        all_ifaces = self.inspect_interfaces()
+        active = [i for i in all_ifaces if i.get("healthy") and not i.get("is_loopback")]
+        mp = self.multipath_supported()
+        return {
+            "interfaces": all_ifaces,
+            "active_count": len(active),
+            "multipath_supported": mp,
+            "multipath_reason": (
+                "Native OS/protocol multipath (MPTCP/MP-QUIC) is not available for "
+                "wrapped transfer engines; using bounded single-interface routing."
+            ),
+        }
+
+    def select_interface(
+        self,
+        target_host: str | None = None,
+        preferred_iface: str | None = None,
+    ) -> dict[str, Any]:
+        """Select the best bounded interface for *target_host* or *preferred_iface*."""
+        all_ifaces = self.inspect_interfaces()
+        if preferred_iface:
+            for iface in all_ifaces:
+                if iface["name"] == preferred_iface and iface.get("healthy"):
+                    return {
+                        "interface": iface["name"],
+                        "address": (iface["ipv4"] or iface["ipv6"] or [None])[0],
+                        "type": iface["type"],
+                        "multipath_supported": False,
+                        "reason": f"Using requested healthy interface {iface['name']}",
+                    }
+
+        if target_host and _is_lan_or_loopback_host(target_host):
+            if target_host in ("127.0.0.1", "localhost", "::1"):
+                for iface in all_ifaces:
+                    if iface.get("is_loopback") and iface.get("healthy"):
+                        return {
+                            "interface": iface["name"],
+                            "address": (iface["ipv4"] or iface["ipv6"] or ["127.0.0.1"])[0],
+                            "type": "loopback",
+                            "multipath_supported": False,
+                            "reason": f"Target {target_host} is loopback; bound to {iface['name']}",
+                        }
+
+        active = [i for i in all_ifaces if i.get("healthy") and not i.get("is_loopback")]
+        # Prefer wired ethernet over wifi over vpn/other
+        priority = {"ethernet": 0, "wifi": 1, "other": 2, "vpn": 3, "loopback": 4}
+        active.sort(key=lambda i: priority.get(i.get("type", "other"), 9))
+        if active:
+            chosen = active[0]
+            return {
+                "interface": chosen["name"],
+                "address": (chosen["ipv4"] or chosen["ipv6"] or [None])[0],
+                "type": chosen["type"],
+                "multipath_supported": False,
+                "reason": f"Selected healthiest {chosen['type']} interface {chosen['name']}",
+            }
+
+        return {
+            "interface": "lo0" if sys.platform == "darwin" else "lo",
+            "address": "127.0.0.1",
+            "type": "loopback",
+            "multipath_supported": False,
+            "reason": "No non-loopback interfaces active; falling back to loopback",
+        }
+
+
+class NetworkMonitor:
+    """Lightweight background-safe connectivity monitor with checkpointed failover."""
+
+    def __init__(
+        self,
+        interval: float = 5.0,
+        relays: list[tuple[str, int]] | None = None,
+        gateway_host: str = "1.1.1.1",
+        gateway_port: int = 53,
+        timeout: float = 1.5,
+        on_failover: Callable[[dict[str, Any]], Any] | None = None,
+        checkpoint_cb: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        self.interval = max(0.2, float(interval))
+        self.relays = list(relays) if relays is not None else [
+            ("croc.schollz.com", 9009),
+            ("relay.magic-wormhole.io", 4000),
+        ]
+        self.gateway_host = gateway_host
+        self.gateway_port = gateway_port
+        self.timeout = timeout
+        self.on_failover = on_failover
+        self.checkpoint_cb = checkpoint_cb
+
+        self._mp = MultipathManager()
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_state: dict[str, Any] | None = None
+        self._failover_events: list[dict[str, Any]] = []
+
+    def check_once(self) -> dict[str, Any]:
+        """Run one synchronous connectivity check and trigger failover if path drops."""
+        active_ifaces = self._mp.active_interfaces(include_loopback=False)
+        iface_names = sorted(i["name"] for i in active_ifaces)
+        internet_ok = _routing_probe_tcp(self.gateway_host, self.gateway_port, timeout=self.timeout)
+
+        relay_status: dict[str, bool] = {}
+        for host, port in self.relays:
+            relay_status[f"{host}:{port}"] = _routing_probe_tcp(host, port, timeout=self.timeout)
+
+        any_relay_ok = any(relay_status.values()) if relay_status else internet_ok
+
+        state = {
+            "timestamp": time.time(),
+            "interfaces": iface_names,
+            "interface_count": len(iface_names),
+            "internet_reachable": internet_ok,
+            "relays": relay_status,
+            "any_relay_reachable": any_relay_ok,
+            "healthy": bool(iface_names) and (internet_ok or any_relay_ok),
+        }
+
+        failover_event: dict[str, Any] | None = None
+        with self._lock:
+            prev = self._last_state
+            if prev is not None:
+                path_dropped = (
+                    (prev.get("internet_reachable") and not internet_ok)
+                    or (prev.get("any_relay_reachable") and not any_relay_ok)
+                    or (prev.get("interface_count", 0) > 0 and len(iface_names) == 0)
+                )
+                iface_changed = prev.get("interfaces") != iface_names
+                if path_dropped or (iface_changed and not state["healthy"]):
+                    failover_event = {
+                        "event": "path_dropped",
+                        "timestamp": state["timestamp"],
+                        "previous": prev,
+                        "current": state,
+                        "reason": (
+                            "Active network path dropped "
+                            f"(internet={internet_ok}, relays={any_relay_ok}, ifaces={iface_names})"
+                        ),
+                    }
+                    self._failover_events.append(failover_event)
+            self._last_state = state
+
+        if failover_event is not None:
+            if self.checkpoint_cb is not None:
+                try:
+                    self.checkpoint_cb(failover_event)
+                except Exception:
+                    pass
+            if self.on_failover is not None:
+                try:
+                    self.on_failover(failover_event)
+                except Exception:
+                    pass
+
+        return state
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.check_once()
+            except Exception:
+                pass
+            if self._stop_event.wait(self.interval):
+                break
+
+    def start(self) -> None:
+        """Start the background daemon monitoring thread."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop,
+                name="wormcroc-network-monitor",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Signal the background monitoring thread to stop and wait briefly."""
+        self._stop_event.set()
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def is_running(self) -> bool:
+        """Return True if the background monitor thread is alive."""
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def status(self) -> dict[str, Any]:
+        """Return the latest connectivity state and recorded failover events."""
+        with self._lock:
+            return {
+                "running": self._thread is not None and self._thread.is_alive(),
+                "last_state": self._last_state,
+                "failover_count": len(self._failover_events),
+                "failover_events": list(self._failover_events),
+            }
+
+
+def evaluate_routes(
+    registry: Any = None,
+    target_host: str | None = None,
+    file_size: int = 0,
+    require_resume: bool = False,
+    offline_only: bool = False,
+    mode: str | RouteMode = "auto",
+    preferred: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> RouteDecision:
+    """Evaluate transfer engines and return an explained ``RouteDecision``."""
+    try:
+        route_mode = RouteMode(mode.value if isinstance(mode, RouteMode) else str(mode).lower())
+    except ValueError as exc:
+        raise ValueError(f"invalid route mode {mode!r}; expected auto, manual, or advanced") from exc
+
+    if registry is None:
+        try:
+            pass
+
+            registry = AdapterRegistry()
+        except Exception:
+            registry = None
+
+    mp = MultipathManager()
+    multipath_ok = mp.multipath_supported()
+    warnings: list[str] = []
+
+    is_lan_target = _is_lan_or_loopback_host(target_host)
+    if target_host and not is_lan_target:
+        # Quick non-blocking check if LocalSend port is reachable on target_host
+        if _routing_probe_tcp(target_host, 53317, timeout=0.35):
+            is_lan_target = True
+
+    bench_mbps = _extract_benchmark_mbps(cfg)
+
+    # Resolve preferred engine from arg or config
+    manual_pref = preferred
+    if not manual_pref and cfg and isinstance(cfg, dict):
+        cfg_pref = cfg.get("preferred_engine")
+        if cfg_pref and cfg_pref != "ask":
+            manual_pref = str(cfg_pref)
+
+    candidates: list[dict[str, Any]] = []
+    for name in _EVALUATED_ENGINES:
+        st = _resolve_engine_state(name, registry=registry)
+        score = float(st["base_score"])
+        reasons: list[str] = []
+
+        if not st["available"]:
+            score -= 100.0
+            reasons.append("not installed/available")
+        else:
+            reasons.append("available")
+
+        # Offline constraint
+        if offline_only:
+            if name == "localsend":
+                score += 22.0
+                reasons.append("fully offline LAN HTTP")
+            elif name in ("fsend", "lightning", "croc"):
+                score += 8.0
+                reasons.append("supports offline/LAN transfer")
+            elif name == "wormhole":
+                score -= 45.0
+                reasons.append("requires internet relay by default (penalized for offline_only)")
+
+        # Resume constraint
+        if require_resume:
+            if st["resume"]:
+                score += 25.0
+                reasons.append("supports chunked resume")
+            else:
+                score -= 30.0
+                reasons.append("lacks native resume")
+
+        # LAN reachability vs WAN/relay
+        if target_host is not None:
+            if is_lan_target:
+                if name == "localsend":
+                    score += 24.0
+                    reasons.append(f"direct LAN target {target_host}")
+                elif name in ("fsend", "lightning"):
+                    score += 12.0
+                    reasons.append(f"direct QUIC to LAN target {target_host}")
+                elif name == "croc":
+                    score += 4.0
+                    reasons.append("supports LAN peer discovery")
+            else:
+                if name == "localsend":
+                    score -= 35.0
+                    reasons.append(f"LocalSend requires LAN reachability (target {target_host} is non-LAN)")
+                elif st["relay_fallback"]:
+                    score += 10.0
+                    reasons.append("supports relay/NAT traversal for WAN target")
+        else:
+            # No target_host (code-based rendezvous)
+            if name == "localsend":
+                score -= 18.0
+                reasons.append("requires target host/LAN discovery")
+            elif st["relay_fallback"]:
+                score += 8.0
+                reasons.append("code-based relay/P2P rendezvous")
+
+        # File size heuristics
+        if file_size >= 50 * 1024 * 1024:
+            if st["resume"]:
+                score += 10.0
+                reasons.append("resume-safe for large file")
+            if st["quic"]:
+                score += 8.0
+                reasons.append("high-throughput QUIC transport")
+            if name == "wormhole":
+                score -= 10.0
+                reasons.append("slower PAKE/transit for large files")
+        elif 0 < file_size < 1024 * 1024:
+            if name in ("croc", "wormhole", "localsend"):
+                score += 3.0
+
+        # Measured benchmark profile bonus
+        if name in bench_mbps:
+            mbps = bench_mbps[name]
+            bonus = min(15.0, round(mbps / 25.0, 2))
+            score += bonus
+            reasons.append(f"measured {mbps:.1f} Mbps (+{bonus:.1f})")
+
+        candidates.append(
+            {
+                "engine": name,
+                "score": round(score, 2),
+                "available": st["available"],
+                "reason": "; ".join(reasons),
+                "summary": st["summary"],
+                "resume": st["resume"],
+                "offline": st["offline"],
+            }
+        )
+
+    candidates.sort(key=lambda c: c["score"], reverse=True)
+
+    # Manual mode override
+    if route_mode == RouteMode.MANUAL and manual_pref:
+        match = next((c for c in candidates if c["engine"] == manual_pref), None)
+        if match is None:
+            warnings.append(f"Preferred engine '{manual_pref}' is not a known transfer engine.")
+        elif not match["available"]:
+            warnings.append(
+                f"Preferred engine '{manual_pref}' is not available; falling back to best available route."
+            )
+        else:
+            if offline_only and not match["offline"]:
+                warnings.append(
+                    f"Manual engine '{manual_pref}' typically requires an internet relay (conflicts with offline_only=True)."
+                )
+            if require_resume and not match["resume"]:
+                warnings.append(
+                    f"Manual engine '{manual_pref}' does not support native resume (conflicts with require_resume=True)."
+                )
+            alts = [c for c in candidates if c["engine"] != manual_pref]
+            return RouteDecision(
+                engine=match["engine"],
+                reason=f"Manual mode selected {match['engine']} (score {match['score']}): {match['reason']}.",
+                score=match["score"],
+                alternatives=alts,
+                multipath_supported=multipath_ok,
+                warnings=warnings,
+            )
+
+    avail_candidates = [c for c in candidates if c["available"]]
+    if not avail_candidates:
+        warnings.append("No transfer engines are currently available.")
+        top = candidates[0]
+        return RouteDecision(
+            engine=top["engine"],
+            reason=f"No available engines detected; {top['engine']} is listed as fallback ({top['reason']}).",
+            score=top["score"],
+            alternatives=candidates[1:],
+            multipath_supported=multipath_ok,
+            warnings=warnings,
+        )
+
+    chosen = avail_candidates[0]
+    if offline_only and not chosen["offline"]:
+        warnings.append(
+            f"Selected '{chosen['engine']}' may require relay connectivity despite offline_only=True."
+        )
+    if require_resume and not chosen["resume"]:
+        warnings.append(
+            f"Selected '{chosen['engine']}' does not support native resume; no resume-capable engine was available."
+        )
+
+    if route_mode == RouteMode.ADVANCED:
+        iface_info = mp.select_interface(target_host=target_host)
+        if not multipath_ok:
+            warnings.append(
+                f"Multipath unavailable; bounded to interface {iface_info['interface']} ({iface_info['type']})."
+            )
+
+    alts = [c for c in candidates if c["engine"] != chosen["engine"]]
+    reason = (
+        f"Selected {chosen['engine']} (score {chosen['score']}): "
+        f"{chosen['summary']} — {chosen['reason']}."
+    )
+    return RouteDecision(
+        engine=chosen["engine"],
+        reason=reason,
+        score=chosen["score"],
+        alternatives=alts,
+        multipath_supported=multipath_ok,
+        warnings=warnings,
+    )
+
+# ==========================================================================
+# benchmark.py
+# ==========================================================================
+
+_DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
+
+def deterministic_bytes(size_bytes: int, chunk_size: int = _DEFAULT_CHUNK_SIZE) -> Iterator[bytes]:
+    """Yield *size_bytes* of reproducible deterministic non-zero bytes."""
+    if size_bytes <= 0:
+        return
+    seed_block = hashlib.sha256(b"wormcroc-benchmark-seed-v1").digest()
+    # Expand a 64 KiB deterministic pattern block once for fast streaming.
+    unit = b"".join(
+        hashlib.sha256(seed_block + i.to_bytes(4, "big")).digest()
+        for i in range(64)
+    )  # 2048 bytes
+    pattern = unit * max(1, (min(chunk_size, 65536) + len(unit) - 1) // len(unit))
+    pattern = pattern[: min(chunk_size, 65536)]
+
+    remaining = int(size_bytes)
+    while remaining > 0:
+        to_emit = min(remaining, chunk_size)
+        if to_emit <= len(pattern):
+            yield pattern[:to_emit]
+        else:
+            reps, rem = divmod(to_emit, len(pattern))
+            buf = pattern * reps
+            if rem:
+                buf += pattern[:rem]
+            yield buf
+        remaining -= to_emit
+
+
+def _mbps(num_bytes: int, elapsed_s: float) -> float:
+    """Convert bytes and seconds into Megabytes/sec (MB/s, 10^6 bytes) and Mbps."""
+    if elapsed_s <= 0:
+        return 0.0
+    return round((num_bytes * 8.0) / (elapsed_s * 1_000_000.0), 3)
+
+
+def _mibs(num_bytes: int, elapsed_s: float) -> float:
+    """Convert bytes and seconds into MiB/s."""
+    if elapsed_s <= 0:
+        return 0.0
+    return round(num_bytes / (elapsed_s * 1024.0 * 1024.0), 3)
+
+
+def measure_disk_io(size_bytes: int, chunk_size: int = _DEFAULT_CHUNK_SIZE) -> dict[str, Any]:
+    """Measure real local disk sequential write (with fsync) and read throughput."""
+    if size_bytes <= 0:
+        raise ValueError("size_bytes must be positive")
+
+    fd, tmp_path = tempfile.mkstemp(prefix="wormcroc-bench-", suffix=".bin")
+    os.close(fd)
+    try:
+        t0 = time.perf_counter()
+        with open(tmp_path, "wb") as f:
+            for chunk in deterministic_bytes(size_bytes, chunk_size=chunk_size):
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        write_s = max(time.perf_counter() - t0, 1e-9)
+
+        t1 = time.perf_counter()
+        bytes_read = 0
+        with open(tmp_path, "rb") as f:
+            while True:
+                buf = f.read(chunk_size)
+                if not buf:
+                    break
+                bytes_read += len(buf)
+        read_s = max(time.perf_counter() - t1, 1e-9)
+
+        return {
+            "size_bytes": size_bytes,
+            "bytes_read": bytes_read,
+            "write_s": round(write_s, 6),
+            "write_mbps": _mbps(size_bytes, write_s),
+            "write_mibs": _mibs(size_bytes, write_s),
+            "read_s": round(read_s, 6),
+            "read_mbps": _mbps(bytes_read, read_s),
+            "read_mibs": _mibs(bytes_read, read_s),
+        }
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def measure_hashing(size_bytes: int, chunk_size: int = _DEFAULT_CHUNK_SIZE) -> dict[str, Any]:
+    """Measure real SHA-256 and BLAKE3 (or BLAKE2b fallback) hashing throughput."""
+    if size_bytes <= 0:
+        raise ValueError("size_bytes must be positive")
+
+    # Pre-materialize chunks up to 4 MiB or stream deterministically to isolate hash speed
+    chunks = list(deterministic_bytes(size_bytes, chunk_size=chunk_size))
+
+    t0 = time.perf_counter()
+    sha = hashlib.sha256()
+    for c in chunks:
+        sha.update(c)
+    sha_digest = sha.hexdigest()
+    sha_s = max(time.perf_counter() - t0, 1e-9)
+
+    blake3_mod = None
+    try:
+        import blake3 as _blake3  # type: ignore
+
+        blake3_mod = _blake3
+    except ImportError:
+        blake3_mod = None
+
+    if blake3_mod is not None:
+        primary_algo = "blake3"
+        t1 = time.perf_counter()
+        h = blake3_mod.blake3()
+        for c in chunks:
+            h.update(c)
+        primary_digest = h.hexdigest()
+        primary_s = max(time.perf_counter() - t1, 1e-9)
+    else:
+        primary_algo = "blake2b"
+        t1 = time.perf_counter()
+        h = hashlib.blake2b()
+        for c in chunks:
+            h.update(c)
+        primary_digest = h.hexdigest()
+        primary_s = max(time.perf_counter() - t1, 1e-9)
+
+    return {
+        "size_bytes": size_bytes,
+        "primary_algorithm": primary_algo,
+        "blake3_installed": blake3_mod is not None,
+        "primary_s": round(primary_s, 6),
+        "primary_mbps": _mbps(size_bytes, primary_s),
+        "primary_mibs": _mibs(size_bytes, primary_s),
+        "primary_digest": primary_digest,
+        "sha256_s": round(sha_s, 6),
+        "sha256_mbps": _mbps(size_bytes, sha_s),
+        "sha256_mibs": _mibs(size_bytes, sha_s),
+        "sha256_digest": sha_digest,
+    }
+
+
+def _rss_bytes(ru_maxrss: int) -> int:
+    """Normalize resource.getrusage().ru_maxrss to bytes (bytes on macOS, KiB on Linux)."""
+    if sys.platform == "darwin":
+        return int(ru_maxrss)
+    return int(ru_maxrss) * 1024
+
+
+def measure_localsend_loopback(size_bytes: int) -> dict[str, Any]:
+    """Run a genuine LocalSend v2 HTTP loopback transfer on 127.0.0.1 and verify SHA-256."""
+    expected_sha = hashlib.sha256()
+    payload_chunks = list(deterministic_bytes(size_bytes, chunk_size=_DEFAULT_CHUNK_SIZE))
+    for c in payload_chunks:
+        expected_sha.update(c)
+    expected_digest = expected_sha.hexdigest()
+
+    received_state: dict[str, Any] = {
+        "bytes": 0,
+        "sha256": "",
+        "session_id": "bench-session-1",
+        "file_id": "bench-file-1",
+        "token": "bench-token-1",
+    }
+
+    class _LocalSendBenchHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/localsend/v2/prepare-upload":
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length) if length > 0 else b""
+                resp = json.dumps(
+                    {
+                        "sessionId": received_state["session_id"],
+                        "files": {received_state["file_id"]: received_state["token"]},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            if parsed.path == "/api/localsend/v2/upload":
+                length = int(self.headers.get("Content-Length", "0"))
+                h = hashlib.sha256()
+                remaining = length
+                total = 0
+                while remaining > 0:
+                    block = self.rfile.read(min(remaining, 262144))
+                    if not block:
+                        break
+                    h.update(block)
+                    total += len(block)
+                    remaining -= len(block)
+                received_state["bytes"] = total
+                received_state["sha256"] = h.hexdigest()
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalSendBenchHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        t0 = time.perf_counter()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            prep_body = json.dumps(
+                {
+                    "info": {"alias": "wormcroc-bench", "version": "2.0"},
+                    "files": {
+                        "bench-file-1": {
+                            "id": "bench-file-1",
+                            "fileName": "benchmark.bin",
+                            "size": size_bytes,
+                            "fileType": "application/octet-stream",
+                            "sha256": expected_digest,
+                        }
+                    },
+                }
+            ).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/localsend/v2/prepare-upload",
+                body=prep_body,
+                headers={"Content-Type": "application/json"},
+            )
+            prep_resp = conn.getresponse()
+            prep_data = json.loads(prep_resp.read().decode("utf-8"))
+            sid = prep_data["sessionId"]
+            tok = prep_data["files"]["bench-file-1"]
+
+            upload_path = (
+                f"/api/localsend/v2/upload?sessionId={urllib.parse.quote(sid)}"
+                f"&fileId=bench-file-1&token={urllib.parse.quote(tok)}"
+            )
+            conn.putrequest("POST", upload_path)
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size_bytes))
+            conn.endheaders()
+            for chunk in payload_chunks:
+                conn.send(chunk)
+            up_resp = conn.getresponse()
+            _ = up_resp.read()
+            if up_resp.status != 200:
+                raise RuntimeError(f"LocalSend loopback upload failed with HTTP {up_resp.status}")
+        finally:
+            conn.close()
+        elapsed_s = max(time.perf_counter() - t0, 1e-9)
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+    verified = (
+        received_state["bytes"] == size_bytes
+        and received_state["sha256"] == expected_digest
+    )
+    return {
+        "engine": "localsend",
+        "available": True,
+        "status": "measured",
+        "bytes_transferred": received_state["bytes"],
+        "duration_s": round(elapsed_s, 6),
+        "throughput_mbps": _mbps(received_state["bytes"], elapsed_s),
+        "throughput_mibs": _mibs(received_state["bytes"], elapsed_s),
+        "verified": verified,
+        "protocol": "localsend-v2-http-loopback",
+    }
+
+
+def _check_engine_available(engine: str, registry: Any = None) -> bool:
+    if registry is not None:
+        adapter = None
+        if hasattr(registry, "get") and callable(registry.get):
+            try:
+                adapter = registry.get(engine)
+            except Exception:
+                adapter = None
+        elif isinstance(registry, dict):
+            adapter = registry.get(engine)
+        if adapter is not None:
+            is_avail = getattr(adapter, "is_available", None)
+            if callable(is_avail):
+                try:
+                    return bool(is_avail())
+                except Exception:
+                    return False
+            if isinstance(adapter, dict):
+                return bool(adapter.get("available", False))
+
+    if engine == "localsend":
+        return True
+    if engine == "lightning":
+        return have("lightning-p2p") or have("lightning")
+    return have(engine)
+
+
+def _benchmark_default_db_path() -> Path:
+    override = os.environ.get("WORMCROC_DB", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "wormcroc" / "wormcroc.db"
+    return Path.home() / ".local" / "share" / "wormcroc" / "wormcroc.db"
+
+
+def _persist_benchmark(result: dict[str, Any], store: Any = None) -> str | None:
+    """Persist benchmark results into SQLite ``benchmark_results``."""
+    # 1. Use store.record_benchmark if provided
+    if store is not None and hasattr(store, "record_benchmark") and callable(store.record_benchmark):
+        try:
+            store.record_benchmark(result)
+            return "store.record_benchmark"
+        except Exception:
+            pass
+
+    # 2. Try importing wormcroc.store if no explicit store was given
+    if store is None:
+        try:
+            store_mod = sys.modules[__name__]
+
+            if hasattr(store_mod, "record_benchmark") and callable(store_mod.record_benchmark):
+                store_mod.record_benchmark(result)
+                return "wormcroc.store"
+        except Exception:
+            pass
+
+    # 3. Direct SQLite fallback (supports store as Path/str/Connection or default DB)
+    close_conn = False
+    conn: sqlite3.Connection | None = None
+    db_label: str | None = None
+    try:
+        if isinstance(store, sqlite3.Connection):
+            conn = store
+            db_label = ":memory:"
+        else:
+            db_path = Path(store) if isinstance(store, (str, Path)) else _benchmark_default_db_path()
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            close_conn = True
+            db_label = str(db_path)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS benchmark_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at REAL NOT NULL,
+                engine TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                disk_write_mbps REAL,
+                disk_read_mbps REAL,
+                hash_algorithm TEXT,
+                hash_mbps REAL,
+                sha256_mbps REAL,
+                loopback_mbps REAL,
+                peak_rss_bytes INTEGER,
+                cpu_total_s REAL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        disk = result.get("disk", {})
+        hashing = result.get("hashing", {})
+        res = result.get("resources", {})
+        engines_map = result.get("engines", {})
+        payload = json.dumps(result)
+        ts = float(result.get("timestamp", time.time()))
+        size_bytes = int(result.get("size_bytes", 0))
+
+        if engines_map:
+            for eng_name, eng_data in engines_map.items():
+                conn.execute(
+                    """
+                    INSERT INTO benchmark_results (
+                        created_at, engine, size_bytes, disk_write_mbps, disk_read_mbps,
+                        hash_algorithm, hash_mbps, sha256_mbps, loopback_mbps,
+                        peak_rss_bytes, cpu_total_s, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ts,
+                        eng_name,
+                        size_bytes,
+                        disk.get("write_mbps"),
+                        disk.get("read_mbps"),
+                        hashing.get("primary_algorithm"),
+                        hashing.get("primary_mbps"),
+                        hashing.get("sha256_mbps"),
+                        eng_data.get("throughput_mbps"),
+                        res.get("peak_rss_bytes"),
+                        res.get("cpu_total_s"),
+                        payload,
+                    ),
+                )
+        else:
+            conn.execute(
+                """
+                INSERT INTO benchmark_results (
+                    created_at, engine, size_bytes, disk_write_mbps, disk_read_mbps,
+                    hash_algorithm, hash_mbps, sha256_mbps, loopback_mbps,
+                    peak_rss_bytes, cpu_total_s, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    "system",
+                    size_bytes,
+                    disk.get("write_mbps"),
+                    disk.get("read_mbps"),
+                    hashing.get("primary_algorithm"),
+                    hashing.get("primary_mbps"),
+                    hashing.get("sha256_mbps"),
+                    None,
+                    res.get("peak_rss_bytes"),
+                    res.get("cpu_total_s"),
+                    payload,
+                ),
+            )
+        conn.commit()
+        return db_label
+    except Exception:
+        return None
+    finally:
+        if close_conn and conn is not None:
+            conn.close()
+
+
+def format_benchmark_summary(result: dict[str, Any]) -> str:
+    """Format a structured benchmark result dict into a readable terminal summary."""
+    disk = result.get("disk", {})
+    hashing = result.get("hashing", {})
+    res = result.get("resources", {})
+    engines = result.get("engines", {})
+
+    lines = [
+        f"wormcroc benchmark ({human_bytes(result.get('size_bytes', 0))}, deterministic bytes)",
+        f"  Disk Write : {disk.get('write_mbps', 0):.1f} Mbps ({disk.get('write_mibs', 0):.1f} MiB/s) in {disk.get('write_s', 0):.3f}s",
+        f"  Disk Read  : {disk.get('read_mbps', 0):.1f} Mbps ({disk.get('read_mibs', 0):.1f} MiB/s) in {disk.get('read_s', 0):.3f}s",
+        f"  Hash ({hashing.get('primary_algorithm', 'blake2b')}): {hashing.get('primary_mbps', 0):.1f} Mbps ({hashing.get('primary_mibs', 0):.1f} MiB/s)",
+        f"  Hash (sha256) : {hashing.get('sha256_mbps', 0):.1f} Mbps ({hashing.get('sha256_mibs', 0):.1f} MiB/s)",
+        f"  Peak RSS RAM  : {res.get('peak_rss_mb', 0):.2f} MiB",
+        f"  CPU Time      : user={res.get('cpu_user_s', 0):.3f}s sys={res.get('cpu_sys_s', 0):.3f}s total={res.get('cpu_total_s', 0):.3f}s",
+        "  Engine Loopback:",
+    ]
+    for name, info in engines.items():
+        status = info.get("status", "unknown")
+        mbps = info.get("throughput_mbps")
+        if mbps is not None:
+            lines.append(
+                f"    - {name:<10}: {mbps:.1f} Mbps ({info.get('throughput_mibs', 0):.1f} MiB/s) [{status}]"
+            )
+        else:
+            lines.append(f"    - {name:<10}: {status}")
+    return "\n".join(lines)
+
+
+def run_benchmark(
+    engines: list[str] | tuple[str, ...] | None = None,
+    size_bytes: int = 10 * 1024 * 1024,
+    registry: Any = None,
+    store: Any = None,
+) -> dict[str, Any]:
+    """Run real local disk, hashing, resource, and engine loopback benchmarks."""
+    if size_bytes <= 0:
+        raise ValueError("size_bytes must be positive")
+
+    target_engines = list(engines) if engines is not None else [
+        "localsend",
+        "croc",
+        "wormhole",
+        "fsend",
+        "lightning",
+    ]
+
+    ru_start = resource.getrusage(resource.RUSAGE_SELF)
+    t_total_start = time.perf_counter()
+
+    disk_res = measure_disk_io(size_bytes)
+    hash_res = measure_hashing(size_bytes)
+
+    engine_results: dict[str, dict[str, Any]] = {}
+    for eng in target_engines:
+        avail = _check_engine_available(eng, registry=registry)
+        if eng == "localsend" and avail:
+            engine_results[eng] = measure_localsend_loopback(size_bytes)
+        elif not avail:
+            engine_results[eng] = {
+                "engine": eng,
+                "available": False,
+                "status": "unavailable",
+                "throughput_mbps": None,
+                "throughput_mibs": None,
+            }
+        else:
+            engine_results[eng] = {
+                "engine": eng,
+                "available": True,
+                "status": "available_not_benchmarked",
+                "throughput_mbps": None,
+                "throughput_mibs": None,
+            }
+
+    ru_end = resource.getrusage(resource.RUSAGE_SELF)
+    total_s = max(time.perf_counter() - t_total_start, 1e-9)
+    cpu_user_s = round(max(0.0, ru_end.ru_utime - ru_start.ru_utime), 6)
+    cpu_sys_s = round(max(0.0, ru_end.ru_stime - ru_start.ru_stime), 6)
+    peak_rss_bytes = _rss_bytes(ru_end.ru_maxrss)
+
+    result: dict[str, Any] = {
+        "timestamp": time.time(),
+        "size_bytes": size_bytes,
+        "total_duration_s": round(total_s, 6),
+        "disk": disk_res,
+        "hashing": hash_res,
+        "resources": {
+            "peak_rss_bytes": peak_rss_bytes,
+            "peak_rss_mb": round(peak_rss_bytes / (1024.0 * 1024.0), 3),
+            "cpu_user_s": cpu_user_s,
+            "cpu_sys_s": cpu_sys_s,
+            "cpu_total_s": round(cpu_user_s + cpu_sys_s, 6),
+        },
+        "engines": engine_results,
+    }
+
+    stored_at = _persist_benchmark(result, store=store)
+    result["stored_at"] = stored_at
+    result["summary"] = format_benchmark_summary(result)
+    return result
+
+# ==========================================================================
+# queue_mgr.py
+# ==========================================================================
+
+class Priority(IntEnum):
+    """Transfer queue priority levels (lower integer = higher priority)."""
+
+    CRITICAL = 0
+    HIGH = 1
+    NORMAL = 2
+    LOW = 3
+
+
+def coerce_priority(value: Priority | int | str) -> Priority:
+    """Convert an int, string name, or Priority into a Priority enum value."""
+    if isinstance(value, Priority):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return Priority(max(0, min(3, value)))
+    if isinstance(value, str):
+        key = value.strip().upper()
+        if key in Priority.__members__:
+            return Priority[key]
+        try:
+            return Priority(max(0, min(3, int(key))))
+        except ValueError as exc:
+            raise ValueError(f"invalid priority: {value!r}") from exc
+    raise ValueError(f"invalid priority: {value!r}")
+
+
+_DURATION_RE = re.compile(r"^\+?(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$", re.I)
+
+
+def parse_duration_seconds(spec: int | float | str) -> float:
+    """Parse a duration like '30m', '2h', '1d', or numeric seconds into float seconds."""
+    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+        val = float(spec)
+        if val <= 0:
+            raise ValueError("duration must be > 0")
+        return val
+    text = str(spec).strip()
+    m = _DURATION_RE.match(text)
+    if not m:
+        raise ValueError(f"invalid duration: {spec!r}")
+    num = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    mult = {
+        "s": 1.0,
+        "sec": 1.0,
+        "secs": 1.0,
+        "m": 60.0,
+        "min": 60.0,
+        "mins": 60.0,
+        "h": 3600.0,
+        "hr": 3600.0,
+        "hrs": 3600.0,
+        "d": 86400.0,
+        "day": 86400.0,
+        "days": 86400.0,
+    }[unit]
+    val = num * mult
+    if val <= 0:
+        raise ValueError("duration must be > 0")
+    return val
+
+
+def parse_timestamp(spec: int | float | str, *, now: float | None = None) -> float:
+    """Parse a Unix timestamp, relative '+10m' offset, or ISO-8601 datetime string."""
+    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+        return float(spec)
+    text = str(spec).strip()
+    if text.startswith("+"):
+        base = time.time() if now is None else float(now)
+        return base + parse_duration_seconds(text)
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    iso = text.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _parse_metadata(row: dict[str, Any] | None) -> dict[str, Any]:
+    if not row:
+        return {}
+    raw = row.get("metadata_json") or "{}"
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+class TransferQueue:
+    """Persistent priority queue backed by ``store.py`` SQLite ``transfers`` table."""
+
+    def __init__(self, store: Store | None = None, *, db_path: str | Path | None = None) -> None:
+        self._owns_store = store is None
+        self.store = store if store is not None else get_store(db_path)
+
+    def close(self) -> None:
+        """Close the underlying Store if this queue created it."""
+        if self._owns_store:
+            self.store.close()
+
+    def enqueue(
+        self,
+        source_path: str = "",
+        *,
+        direction: str = "send",
+        engine: str = "",
+        code: str = "",
+        priority: Priority | int | str = Priority.NORMAL,
+        dest_path: str = "",
+        recipient: str = "",
+        total_bytes: int = 0,
+        metadata: dict[str, Any] | None = None,
+        transfer_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Add a transfer to the persistent queue with ``pending`` state."""
+        prio = int(coerce_priority(priority))
+        return self.store.create_transfer(
+            transfer_id=transfer_id,
+            direction=direction,
+            engine=engine,
+            code=code,
+            state="pending",
+            priority=prio,
+            source_path=source_path,
+            dest_path=dest_path,
+            recipient=recipient,
+            total_bytes=total_bytes,
+            metadata=metadata,
+        )
+
+    def next_pending(self) -> dict[str, Any] | None:
+        """Return the highest-priority pending transfer (ordered by priority, then created_at)."""
+        return self.store.query_one(
+            "SELECT * FROM transfers WHERE state = 'pending' ORDER BY priority ASC, created_at ASC LIMIT 1"
+        )
+
+    def get(self, transfer_id: str) -> dict[str, Any] | None:
+        """Fetch a single transfer by ID."""
+        return self.store.get_transfer(transfer_id)
+
+    def list_queue(self, *, state: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """List queued transfers ordered by priority then creation time."""
+        return self.store.list_transfers(state=state, limit=limit)
+
+    def pause(self, transfer_id: str) -> dict[str, Any] | None:
+        """Pause a pending or active transfer."""
+        row = self.store.get_transfer(transfer_id)
+        if not row:
+            return None
+        if row["state"] in ("completed", "cancelled"):
+            return row
+        return self.store.update_transfer_state(transfer_id, "paused")
+
+    def resume(self, transfer_id: str) -> dict[str, Any] | None:
+        """Resume a paused transfer back to ``pending``."""
+        row = self.store.get_transfer(transfer_id)
+        if not row:
+            return None
+        if row["state"] != "paused":
+            return row
+        return self.store.update_transfer_state(transfer_id, "pending")
+
+    def cancel(self, transfer_id: str) -> dict[str, Any] | None:
+        """Cancel a transfer unless it is already completed."""
+        row = self.store.get_transfer(transfer_id)
+        if not row:
+            return None
+        if row["state"] == "completed":
+            return row
+        return self.store.update_transfer_state(transfer_id, "cancelled")
+
+    def retry(self, transfer_id: str, *, recipient: str | None = None) -> dict[str, Any] | None:
+        """Re-queue a failed or cancelled transfer (or a specific fan-out recipient)."""
+        if recipient is not None:
+            return self.retry_recipient(transfer_id, recipient)
+        row = self.store.get_transfer(transfer_id)
+        if not row:
+            return None
+        meta = _parse_metadata(row)
+        meta["retry_count"] = int(meta.get("retry_count", 0)) + 1
+        return self.store.update_transfer_state(
+            transfer_id,
+            "pending",
+            error="",
+            metadata=meta,
+        )
+
+    def reprioritize(self, transfer_id: str, priority: Priority | int | str) -> dict[str, Any] | None:
+        """Change a transfer's priority without altering its current state."""
+        row = self.store.get_transfer(transfer_id)
+        if not row:
+            return None
+        prio = int(coerce_priority(priority))
+        return self.store.update_transfer_state(transfer_id, row["state"], priority=prio)
+
+    def mark_active(self, transfer_id: str) -> dict[str, Any] | None:
+        """Mark a transfer as ``active``."""
+        return self.store.update_transfer_state(transfer_id, "active")
+
+    def mark_completed(self, transfer_id: str, *, transferred_bytes: int | None = None) -> dict[str, Any] | None:
+        """Mark a transfer as ``completed``."""
+        return self.store.update_transfer_state(
+            transfer_id,
+            "completed",
+            transferred_bytes=transferred_bytes,
+            error="",
+        )
+
+    def mark_failed(self, transfer_id: str, *, error: str = "") -> dict[str, Any] | None:
+        """Mark a transfer as ``failed`` with an error message."""
+        return self.store.update_transfer_state(transfer_id, "failed", error=error)
+
+    # ------------------------------------------------------------------
+    # Multi-recipient fan-out
+    # ------------------------------------------------------------------
+
+    def enqueue_multi_recipient(
+        self,
+        source_path: str,
+        recipients: Sequence[str],
+        *,
+        direction: str = "send",
+        engine: str = "",
+        priority: Priority | int | str = Priority.NORMAL,
+        dest_path: str = "",
+        total_bytes: int = 0,
+        metadata: dict[str, Any] | None = None,
+        group_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fan out a transfer to multiple recipients with independent per-recipient tracking."""
+        clean_recipients = [r.strip() for r in recipients if r and r.strip()]
+        if not clean_recipients:
+            raise ValueError("at least one recipient is required")
+
+        gid = group_id or f"grp-{uuid.uuid4().hex[:12]}"
+        base_meta = dict(metadata or {})
+        children: list[dict[str, Any]] = []
+        total = len(clean_recipients)
+
+        for idx, rec in enumerate(clean_recipients):
+            child_meta = {
+                **base_meta,
+                "group_id": gid,
+                "fanout_index": idx,
+                "fanout_total": total,
+            }
+            child = self.enqueue(
+                source_path,
+                direction=direction,
+                engine=engine,
+                priority=priority,
+                dest_path=dest_path,
+                recipient=rec,
+                total_bytes=total_bytes,
+                metadata=child_meta,
+            )
+            children.append(child)
+
+        return {
+            "group_id": gid,
+            "source_path": source_path,
+            "total_recipients": total,
+            "transfers": children,
+        }
+
+    def get_multi_recipient_status(self, group_id: str) -> dict[str, Any]:
+        """Return aggregated and per-recipient status for a fan-out group."""
+        rows = self.store.query_all(
+            "SELECT * FROM transfers WHERE metadata_json LIKE ? ORDER BY created_at ASC",
+            (f'%"group_id": "{group_id}"%',),
+        )
+        matched = [r for r in rows if _parse_metadata(r).get("group_id") == group_id]
+        by_recipient: dict[str, dict[str, Any]] = {}
+        counts: dict[str, int] = {}
+        for r in matched:
+            st = r["state"]
+            counts[st] = counts.get(st, 0) + 1
+            by_recipient[r["recipient"]] = {
+                "transfer_id": r["id"],
+                "state": st,
+                "error": r["error"],
+                "transferred_bytes": r["transferred_bytes"],
+                "total_bytes": r["total_bytes"],
+            }
+        return {
+            "group_id": group_id,
+            "total": len(matched),
+            "counts": counts,
+            "recipients": by_recipient,
+            "transfers": matched,
+        }
+
+    def retry_recipient(self, group_id: str, recipient: str) -> dict[str, Any] | None:
+        """Independently retry a single recipient's transfer within a fan-out group."""
+        status = self.get_multi_recipient_status(group_id)
+        entry = status["recipients"].get(recipient)
+        if not entry:
+            return None
+        return self.retry(entry["transfer_id"])
+
+
+class ScheduleManager:
+    """Persists and evaluates scheduled transfers in SQLite ``schedules`` table."""
+
+    def __init__(self, store: Store | None = None, *, db_path: str | Path | None = None) -> None:
+        self._owns_store = store is None
+        self.store = store if store is not None else get_store(db_path)
+
+    def close(self) -> None:
+        """Close the underlying Store if this manager created it."""
+        if self._owns_store:
+            self.store.close()
+
+    def add_schedule(
+        self,
+        transfer_spec: dict[str, Any],
+        *,
+        run_at: int | float | str | None = None,
+        every_seconds: int | float | str | None = None,
+        when_device: str = "",
+        when_network: str = "",
+        enabled: bool = True,
+        schedule_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist a scheduled transfer (--at, --every, --when-device, --when-network)."""
+        cur_now = time.time() if now is None else float(now)
+        sid = schedule_id or f"sched-{uuid.uuid4().hex[:12]}"
+        parsed_run_at = parse_timestamp(run_at, now=cur_now) if run_at is not None else None
+        parsed_every = parse_duration_seconds(every_seconds) if every_seconds is not None else None
+
+        if parsed_run_at is None and parsed_every is None and not when_device and not when_network:
+            raise ValueError("schedule requires at least one of run_at, every_seconds, when_device, or when_network")
+
+        if parsed_run_at is not None:
+            next_run = parsed_run_at
+        elif parsed_every is not None:
+            next_run = cur_now + parsed_every
+        else:
+            next_run = None
+
+        with self.store.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO schedules (
+                    id, transfer_spec_json, run_at, interval_seconds,
+                    when_device, when_network, enabled, last_run_at, next_run_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    sid,
+                    json.dumps(transfer_spec, sort_keys=True),
+                    parsed_run_at,
+                    parsed_every,
+                    when_device.strip(),
+                    when_network.strip(),
+                    1 if enabled else 0,
+                    next_run,
+                    cur_now,
+                ),
+            )
+        row = self.get_schedule(sid)
+        assert row is not None
+        return row
+
+    def get_schedule(self, schedule_id: str) -> dict[str, Any] | None:
+        """Fetch a schedule by ID, with decoded ``transfer_spec``."""
+        row = self.store.query_one("SELECT * FROM schedules WHERE id = ?", (schedule_id,))
+        if row:
+            row["transfer_spec"] = json.loads(row["transfer_spec_json"])
+        return row
+
+    def list_schedules(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        """List all persisted schedules."""
+        if enabled_only:
+            rows = self.store.query_all("SELECT * FROM schedules WHERE enabled = 1 ORDER BY created_at ASC")
+        else:
+            rows = self.store.query_all("SELECT * FROM schedules ORDER BY created_at ASC")
+        for r in rows:
+            r["transfer_spec"] = json.loads(r["transfer_spec_json"])
+        return rows
+
+    def set_enabled(self, schedule_id: str, enabled: bool) -> bool:
+        """Enable or disable a schedule."""
+        with self.store.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE schedules SET enabled = ? WHERE id = ?",
+                (1 if enabled else 0, schedule_id),
+            )
+            return cur.rowcount > 0
+
+    def remove_schedule(self, schedule_id: str) -> bool:
+        """Delete a schedule by ID."""
+        with self.store.transaction() as conn:
+            cur = conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+            return cur.rowcount > 0
+
+    def evaluate_due(
+        self,
+        *,
+        now: float | None = None,
+        available_devices: Sequence[str] | None = None,
+        active_networks: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate enabled schedules and return those that are due, updating their next run."""
+        cur_now = time.time() if now is None else float(now)
+        avail_devs = {d.strip().lower() for d in (available_devices or []) if d}
+        avail_nets = {n.strip().lower() for n in (active_networks or []) if n}
+
+        due_specs: list[dict[str, Any]] = []
+        rows = self.list_schedules(enabled_only=True)
+
+        for row in rows:
+            sid = row["id"]
+            next_run = row.get("next_run_at")
+            interval = row.get("interval_seconds")
+            req_dev = (row.get("when_device") or "").strip().lower()
+            req_net = (row.get("when_network") or "").strip().lower()
+
+            if next_run is not None and cur_now < float(next_run):
+                continue
+            if req_dev and req_dev not in avail_devs:
+                continue
+            if req_net and req_net not in avail_nets:
+                continue
+
+            spec = dict(row["transfer_spec"])
+            due_specs.append(
+                {
+                    "schedule_id": sid,
+                    "transfer_spec": spec,
+                    **spec,
+                }
+            )
+
+            with self.store.transaction() as conn:
+                if interval is not None:
+                    new_next = cur_now + float(interval)
+                    conn.execute(
+                        "UPDATE schedules SET last_run_at = ?, next_run_at = ? WHERE id = ?",
+                        (cur_now, new_next, sid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE schedules SET last_run_at = ?, next_run_at = NULL, enabled = 0 WHERE id = ?",
+                        (cur_now, sid),
+                    )
+
+        return due_specs
+
+# ==========================================================================
+# daemon.py
+# ==========================================================================
+
+def data_dir() -> Path:
+    """Return the wormcroc data directory (respecting WORMCROC_DATA_DIR)."""
+    override = os.environ.get("WORMCROC_DATA_DIR", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "wormcroc"
+    return Path.home() / ".local" / "share" / "wormcroc"
+
+
+def default_socket_path() -> Path:
+    """Return the default Unix domain socket path for local daemon IPC."""
+    override = os.environ.get("WORMCROC_SOCK", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return data_dir() / "wormcroc.sock"
+
+
+def default_token_path() -> Path:
+    """Return the default bearer token file path for daemon authentication."""
+    override = os.environ.get("WORMCROC_TOKEN_FILE", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return data_dir() / "daemon.token"
+
+
+def default_pid_path() -> Path:
+    """Return the default PID file path for the background daemon."""
+    return data_dir() / "daemon.pid"
+
+
+def _chmod_0600(path: Path) -> None:
+    if not WINDOWS:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def ensure_auth_token(token_path: Path | str | None = None) -> str:
+    """Load or generate a 0600-protected bearer token for local daemon IPC."""
+    path = Path(token_path) if token_path else default_token_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            _chmod_0600(path)
+            return existing
+    token = secrets.token_urlsafe(32)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (token + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    _chmod_0600(path)
+    return token
+
+
+def verify_bearer_token(auth_header: str | None, expected_token: str) -> bool:
+    """Constant-time verification of a ``Bearer <token>`` header or raw token."""
+    if not auth_header or not expected_token:
+        return False
+    val = auth_header.strip()
+    if val.lower().startswith("bearer "):
+        candidate = val[7:].strip()
+    else:
+        candidate = val
+    return hmac.compare_digest(candidate, expected_token)
+
+
+def _escape_applescript(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _escape_powershell(text: str) -> str:
+    return text.replace("'", "''")
+
+
+def notify(title: str, message: str, *, enabled: bool = True) -> bool:
+    """Send an optional native desktop/mobile notification.
+
+    Supports macOS (``osascript``), Linux (``notify-send``), Windows (PowerShell),
+    and Termux (``termux-notification``). Never raises on failure.
+    """
+    if not enabled:
+        return False
+    try:
+        if IS_TERMUX and shutil.which("termux-notification"):
+            res = subprocess.run(
+                ["termux-notification", "--title", title, "--content", message],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return res.returncode == 0
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            script = (
+                f'display notification "{_escape_applescript(message)}" '
+                f'with title "{_escape_applescript(title)}"'
+            )
+            res = subprocess.run(
+                ["osascript", "-e", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return res.returncode == 0
+        if WINDOWS and shutil.which("powershell"):
+            ps_title = _escape_powershell(title)
+            ps_msg = _escape_powershell(message)
+            ps_script = (
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+                "ContentType = WindowsRuntime] > $null; "
+                "$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+                "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
+                "$n = $t.GetElementsByTagName('text'); "
+                f"$n.Item(0).AppendChild($t.CreateTextNode('{ps_title}')) > $null; "
+                f"$n.Item(1).AppendChild($t.CreateTextNode('{ps_msg}')) > $null; "
+                "$toast = [Windows.UI.Notifications.ToastNotification]::new($t); "
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('wormcroc').Show($toast)"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return res.returncode == 0
+        if shutil.which("notify-send"):
+            res = subprocess.run(
+                ["notify-send", title, message],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
+class _ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class DaemonService:
+    """Background transfer daemon with bounded worker pool and authenticated local IPC."""
+
+    def __init__(
+        self,
+        *,
+        queue: Any = None,
+        schedule_manager: Any = None,
+        store: Any = None,
+        transfer_handler: Callable[[dict[str, Any]], Any] | None = None,
+        max_workers: int = 2,
+        sock_path: Path | str | None = None,
+        token_path: Path | str | None = None,
+        pid_path: Path | str | None = None,
+        http_host: str = "127.0.0.1",
+        http_port: int | None = None,
+        enable_unix_socket: bool = True,
+        enable_http: bool = True,
+        notifications: bool = False,
+        poll_interval: float = 0.5,
+    ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
+        if http_host == "0.0.0.0":
+            raise ValueError("daemon must not bind to 0.0.0.0; use 127.0.0.1")
+
+        self.queue = queue
+        self.schedule_manager = schedule_manager
+        self.store = store
+        self.transfer_handler = transfer_handler
+        self.max_workers = max_workers
+        self.sock_path = Path(sock_path) if sock_path else default_socket_path()
+        self.token_path = Path(token_path) if token_path else default_token_path()
+        self.pid_path = Path(pid_path) if pid_path else default_pid_path()
+        self.http_host = http_host
+        self.http_port = http_port
+        self.enable_unix_socket = enable_unix_socket and hasattr(socket, "AF_UNIX")
+        self.enable_http = enable_http
+        self.notifications = notifications
+        self.poll_interval = poll_interval
+
+        self.token = ensure_auth_token(self.token_path)
+        self.started_at: float | None = None
+        self.stop_event = threading.Event()
+        self._executor: ThreadPoolExecutor | None = None
+        self._active_futures: dict[str, Future[Any]] = {}
+        self._lock = threading.Lock()
+        self._http_server: http.server.ThreadingHTTPServer | None = None
+        self._unix_server: _ThreadingUnixStreamServer | None = None
+        self._http_thread: threading.Thread | None = None
+        self._unix_thread: threading.Thread | None = None
+        self._loop_thread: threading.Thread | None = None
+
+    @property
+    def bound_http_port(self) -> int | None:
+        if self._http_server is not None:
+            return int(self._http_server.server_address[1])
+        return self.http_port
+
+    def _list_queue_items(self) -> list[dict[str, Any]]:
+        if self.queue is not None and hasattr(self.queue, "list_queue"):
+            return list(self.queue.list_queue())
+        return []
+
+    def _list_devices(self) -> list[dict[str, Any]]:
+        if self.store is None:
+            return []
+        if hasattr(self.store, "list_trusted_devices"):
+            return list(self.store.list_trusted_devices())
+        if hasattr(self.store, "list_devices"):
+            return list(self.store.list_devices())
+        if hasattr(self.store, "query_all"):
+            return list(self.store.query_all("SELECT * FROM devices ORDER BY last_seen DESC"))
+        return []
+
+    def _list_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        if self.store is not None and hasattr(self.store, "search_history"):
+            return list(self.store.search_history(limit=limit))
+        return []
+
+    def handle_api_request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Dispatch an authenticated local API request."""
+        clean_path = urlparse(path).path.rstrip("/") or "/"
+        m = method.upper()
+
+        if m == "GET" and clean_path == "/v1/health":
+            with self._lock:
+                active = len([f for f in self._active_futures.values() if not f.done()])
+            uptime = round(time.time() - self.started_at, 3) if self.started_at else 0.0
+            return 200, {
+                "ok": True,
+                "status": "running" if not self.stop_event.is_set() else "stopping",
+                "pid": os.getpid(),
+                "uptime_s": uptime,
+                "max_workers": self.max_workers,
+                "active_workers": active,
+                "http_port": self.bound_http_port,
+                "unix_socket": str(self.sock_path) if self._unix_server else None,
+            }
+
+        if m == "GET" and clean_path == "/v1/queue":
+            return 200, {"queue": self._list_queue_items()}
+
+        if m == "POST" and clean_path == "/v1/queue":
+            payload = body or {}
+            action = str(payload.get("action", "enqueue")).lower()
+            if self.queue is None:
+                return 503, {"error": "queue not configured"}
+            if action == "enqueue":
+                item = self.queue.enqueue(**{k: v for k, v in payload.items() if k != "action"})
+                return 201, {"transfer": item}
+            tid = payload.get("transfer_id") or payload.get("id")
+            if not tid:
+                return 400, {"error": "transfer_id is required"}
+            if action in ("pause", "resume", "cancel", "retry"):
+                fn = getattr(self.queue, action)
+                ok = fn(tid)
+                return (200 if ok else 404), {"ok": bool(ok), "transfer_id": tid, "action": action}
+            if action == "reprioritize":
+                prio = payload.get("priority")
+                if prio is None:
+                    return 400, {"error": "priority is required"}
+                ok = self.queue.reprioritize(tid, prio)
+                return (200 if ok else 404), {"ok": bool(ok), "transfer_id": tid, "priority": prio}
+            return 400, {"error": f"unknown action: {action}"}
+
+        if m == "GET" and clean_path == "/v1/transfers":
+            items = self._list_queue_items()
+            return 200, {"transfers": items}
+
+        if m == "GET" and clean_path == "/v1/devices":
+            return 200, {"devices": self._list_devices()}
+
+        if m == "GET" and clean_path == "/v1/history":
+            return 200, {"history": self._list_history()}
+
+        return 404, {"error": f"not found: {m} {clean_path}"}
+
+    def _start_http_server(self) -> None:
+        service = self
+        port = 0 if self.http_port is None else int(self.http_port)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, status: int, data: dict[str, Any]) -> None:
+                raw = json.dumps(data).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _dispatch(self, method: str) -> None:
+                auth = self.headers.get("Authorization")
+                if not verify_bearer_token(auth, service.token):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                body: dict[str, Any] | None = None
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    raw = self.rfile.read(min(length, 1024 * 1024))
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid json"})
+                        return
+                status, data = service.handle_api_request(method, self.path, body)
+                self._send_json(status, data)
+
+            def do_GET(self) -> None:
+                self._dispatch("GET")
+
+            def do_POST(self) -> None:
+                self._dispatch("POST")
+
+        self._http_server = http.server.ThreadingHTTPServer((self.http_host, port), Handler)
+        self._http_server.daemon_threads = True
+        self._http_thread = threading.Thread(
+            target=self._http_server.serve_forever,
+            name="wormcroc-http-ipc",
+            daemon=True,
+        )
+        self._http_thread.start()
+
+    def _start_unix_server(self) -> None:
+        service = self
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.sock_path.exists():
+            self.sock_path.unlink()
+
+        class UnixHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                line = self.rfile.readline(1024 * 1024)
+                if not line:
+                    return
+                try:
+                    req = json.loads(line.decode("utf-8"))
+                except ValueError:
+                    resp = {"status": 400, "data": {"error": "invalid json"}}
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    return
+                auth = req.get("authorization") or req.get("token")
+                if not verify_bearer_token(auth, service.token):
+                    resp = {"status": 401, "data": {"error": "unauthorized"}}
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    return
+                method = str(req.get("method", "GET"))
+                path = str(req.get("path", "/v1/health"))
+                body = req.get("body")
+                status, data = service.handle_api_request(method, path, body)
+                resp = {"status": status, "data": data}
+                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+
+        self._unix_server = _ThreadingUnixStreamServer(str(self.sock_path), UnixHandler)
+        _chmod_0600(self.sock_path)
+        self._unix_thread = threading.Thread(
+            target=self._unix_server.serve_forever,
+            name="wormcroc-unix-ipc",
+            daemon=True,
+        )
+        self._unix_thread.start()
+
+    def start_servers(self) -> None:
+        """Start configured local IPC servers and worker pool."""
+        self.started_at = time.time()
+        self.stop_event.clear()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="wormcroc-worker")
+        if self.enable_unix_socket:
+            self._start_unix_server()
+        if self.enable_http:
+            self._start_http_server()
+
+    def _run_transfer(self, transfer: dict[str, Any]) -> None:
+        tid = str(transfer.get("id") or transfer.get("transfer_id") or "")
+        try:
+            if self.queue is not None and hasattr(self.queue, "mark_active"):
+                self.queue.mark_active(tid)
+            if self.transfer_handler is not None:
+                self.transfer_handler(transfer)
+            if self.queue is not None and hasattr(self.queue, "mark_completed"):
+                self.queue.mark_completed(tid)
+            if self.notifications:
+                name = transfer.get("file_name") or transfer.get("source_path") or tid
+                notify("wormcroc transfer complete", str(name), enabled=True)
+        except Exception as exc:
+            if self.queue is not None and hasattr(self.queue, "mark_failed"):
+                self.queue.mark_failed(tid, error=str(exc))
+            if self.notifications:
+                notify("wormcroc transfer failed", f"{tid}: {exc}", enabled=True)
+        finally:
+            with self._lock:
+                self._active_futures.pop(tid, None)
+
+    def step(self) -> int:
+        """Run one scheduler/queue dispatch tick. Returns count of newly submitted transfers."""
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="wormcroc-worker")
+
+        if self.schedule_manager is not None and hasattr(self.schedule_manager, "evaluate_due"):
+            due = self.schedule_manager.evaluate_due()
+            if self.queue is not None:
+                for sched in due:
+                    self.queue.enqueue(
+                        source_path=sched.get("source_path", ""),
+                        recipient=sched.get("recipient"),
+                        engine=sched.get("engine"),
+                        priority=sched.get("priority", 2),
+                    )
+
+        submitted = 0
+        if self.queue is None:
+            return 0
+
+        with self._lock:
+            done_ids = [k for k, f in self._active_futures.items() if f.done()]
+            for k in done_ids:
+                self._active_futures.pop(k, None)
+            available_slots = self.max_workers - len(self._active_futures)
+
+        while available_slots > 0:
+            nxt = self.queue.next_pending()
+            if not nxt:
+                break
+            tid = str(nxt.get("id") or nxt.get("transfer_id") or "")
+            with self._lock:
+                if tid in self._active_futures:
+                    break
+                fut = self._executor.submit(self._run_transfer, nxt)
+                self._active_futures[tid] = fut
+                available_slots = self.max_workers - len(self._active_futures)
+                submitted += 1
+        return submitted
+
+    def run_loop(self, *, max_iterations: int | None = None) -> None:
+        """Run the daemon dispatch loop until stop_event is set or max_iterations reached."""
+        if self._http_server is None and self._unix_server is None:
+            self.start_servers()
+        iterations = 0
+        while not self.stop_event.is_set():
+            self.step()
+            iterations += 1
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            self.stop_event.wait(self.poll_interval)
+
+    def start_background(self) -> dict[str, Any]:
+        """Start servers and the dispatch loop in a background thread."""
+        self.start_servers()
+        self.pid_path.parent.mkdir(parents=True, exist_ok=True)
+        self.pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        self._loop_thread = threading.Thread(
+            target=self.run_loop,
+            name="wormcroc-daemon-loop",
+            daemon=True,
+        )
+        self._loop_thread.start()
+        return {
+            "running": True,
+            "pid": os.getpid(),
+            "http_host": self.http_host,
+            "http_port": self.bound_http_port,
+            "unix_socket": str(self.sock_path) if self._unix_server else None,
+            "token_path": str(self.token_path),
+            "max_workers": self.max_workers,
+        }
+
+    def stop(self) -> None:
+        """Stop the daemon loop, IPC servers, and bounded worker pool."""
+        self.stop_event.set()
+        if self._http_server is not None:
+            self._http_server.shutdown()
+            self._http_server.server_close()
+            self._http_server = None
+        if self._unix_server is not None:
+            self._unix_server.shutdown()
+            self._unix_server.server_close()
+            self._unix_server = None
+        if self.sock_path.exists():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        if self.pid_path.exists():
+            try:
+                self.pid_path.unlink()
+            except OSError:
+                pass
+
+
+_ACTIVE_DAEMON: DaemonService | None = None
+_ACTIVE_LOCK = threading.Lock()
+
+
+def run_daemon_loop(
+    queue: Any = None,
+    *,
+    schedule_manager: Any = None,
+    store: Any = None,
+    transfer_handler: Callable[[dict[str, Any]], Any] | None = None,
+    max_workers: int = 2,
+    poll_interval: float = 0.5,
+    max_iterations: int | None = None,
+    stop_event: threading.Event | None = None,
+    enable_unix_socket: bool = False,
+    enable_http: bool = False,
+) -> DaemonService:
+    """Run the daemon transfer loop (foreground or bounded iterations for tests)."""
+    svc = DaemonService(
+        queue=queue,
+        schedule_manager=schedule_manager,
+        store=store,
+        transfer_handler=transfer_handler,
+        max_workers=max_workers,
+        poll_interval=poll_interval,
+        enable_unix_socket=enable_unix_socket,
+        enable_http=enable_http,
+    )
+    if stop_event is not None:
+        svc.stop_event = stop_event
+    try:
+        svc.run_loop(max_iterations=max_iterations)
+    finally:
+        svc.stop()
+    return svc
+
+
+def start_daemon(
+    *,
+    queue: Any = None,
+    schedule_manager: Any = None,
+    store: Any = None,
+    transfer_handler: Callable[[dict[str, Any]], Any] | None = None,
+    max_workers: int = 2,
+    sock_path: Path | str | None = None,
+    token_path: Path | str | None = None,
+    pid_path: Path | str | None = None,
+    http_host: str = "127.0.0.1",
+    http_port: int | None = None,
+    enable_unix_socket: bool = True,
+    enable_http: bool = True,
+    notifications: bool = False,
+) -> dict[str, Any]:
+    """Start the background transfer daemon service in-process."""
+    global _ACTIVE_DAEMON
+    with _ACTIVE_LOCK:
+        if _ACTIVE_DAEMON is not None and not _ACTIVE_DAEMON.stop_event.is_set():
+            return daemon_status(pid_path=pid_path, sock_path=sock_path, token_path=token_path)
+        svc = DaemonService(
+            queue=queue,
+            schedule_manager=schedule_manager,
+            store=store,
+            transfer_handler=transfer_handler,
+            max_workers=max_workers,
+            sock_path=sock_path,
+            token_path=token_path,
+            pid_path=pid_path,
+            http_host=http_host,
+            http_port=http_port,
+            enable_unix_socket=enable_unix_socket,
+            enable_http=enable_http,
+            notifications=notifications,
+        )
+        info = svc.start_background()
+        _ACTIVE_DAEMON = svc
+        return info
+
+
+def stop_daemon(
+    *,
+    pid_path: Path | str | None = None,
+    sock_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Stop the running transfer daemon (in-process or via PID file)."""
+    global _ACTIVE_DAEMON
+    with _ACTIVE_LOCK:
+        if _ACTIVE_DAEMON is not None:
+            _ACTIVE_DAEMON.stop()
+            _ACTIVE_DAEMON = None
+            return {"stopped": True, "mode": "in_process"}
+
+    p_path = Path(pid_path) if pid_path else default_pid_path()
+    s_path = Path(sock_path) if sock_path else default_socket_path()
+    stopped = False
+    if p_path.is_file():
+        try:
+            pid = int(p_path.read_text(encoding="utf-8").strip())
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except (OSError, ValueError):
+            pass
+        try:
+            p_path.unlink()
+        except OSError:
+            pass
+    if s_path.exists():
+        try:
+            s_path.unlink()
+        except OSError:
+            pass
+    return {"stopped": stopped, "mode": "pid_file"}
+
+
+def daemon_status(
+    *,
+    pid_path: Path | str | None = None,
+    sock_path: Path | str | None = None,
+    token_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return the current status of the transfer daemon."""
+    with _ACTIVE_LOCK:
+        if _ACTIVE_DAEMON is not None and not _ACTIVE_DAEMON.stop_event.is_set():
+            _, health = _ACTIVE_DAEMON.handle_api_request("GET", "/v1/health")
+            return {"running": True, **health}
+
+    p_path = Path(pid_path) if pid_path else default_pid_path()
+    s_path = Path(sock_path) if sock_path else default_socket_path()
+    t_path = Path(token_path) if token_path else default_token_path()
+
+    pid: int | None = None
+    alive = False
+    if p_path.is_file():
+        try:
+            pid = int(p_path.read_text(encoding="utf-8").strip())
+            os.kill(pid, 0)
+            alive = True
+        except (OSError, ValueError):
+            alive = False
+
+    if s_path.exists() and t_path.is_file() and hasattr(socket, "AF_UNIX"):
+        try:
+            token = t_path.read_text(encoding="utf-8").strip()
+            resp = ipc_request("/v1/health", sock_path=s_path, token=token)
+            if resp.get("status") == 200:
+                return {"running": True, **resp.get("data", {})}
+        except OSError:
+            pass
+
+    return {
+        "running": alive,
+        "pid": pid,
+        "unix_socket": str(s_path) if s_path.exists() else None,
+    }
+
+
+def ipc_request(
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    sock_path: Path | str | None = None,
+    token: str | None = None,
+    token_path: Path | str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Send an authenticated JSON request over the local Unix domain socket."""
+    s_path = Path(sock_path) if sock_path else default_socket_path()
+    tok = token or ensure_auth_token(token_path)
+    payload = {
+        "authorization": f"Bearer {tok}",
+        "method": method.upper(),
+        "path": path,
+        "body": body,
+    }
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        client.connect(str(s_path))
+        client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            data = client.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+    raw = b"".join(chunks).decode("utf-8").strip()
+    return json.loads(raw)
+
+# ==========================================================================
+# dashboard.py
+# ==========================================================================
+
+def format_bytes(num_bytes: int | float | None) -> str:
+    """Format a byte count into a human-readable string."""
+    if num_bytes is None:
+        return "-"
+    val = float(num_bytes)
+    if val < 0:
+        return "-"
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(val)} B"
+    return f"{val:.1f} {units[idx]}"
+
+
+def format_speed(bps: int | float | None) -> str:
+    """Format bytes per second into a human-readable transfer rate."""
+    if bps is None or float(bps) <= 0:
+        return "-"
+    return f"{format_bytes(bps)}/s"
+
+
+def format_duration(seconds: int | float | None) -> str:
+    """Format a duration in seconds into a compact string."""
+    if seconds is None:
+        return "-"
+    secs = int(max(0, round(float(seconds))))
+    if secs < 60:
+        return f"{secs}s"
+    mins, secs = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {secs:02d}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins:02d}m"
+
+
+def progress_bar(done: int | float, total: int | float, width: int = 20) -> str:
+    """Render an ASCII/Unicode progress bar with percentage."""
+    if width < 4:
+        width = 4
+    if total <= 0:
+        pct = 0.0
+        filled = 0
+    else:
+        pct = max(0.0, min(1.0, float(done) / float(total)))
+        filled = int(round(pct * width))
+    bar = "#" * filled + "-" * (width - filled)
+    return f"[{bar}] {pct * 100:5.1f}%"
+
+
+def _truncate(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3] + "..."
+
+
+def _get(obj: Any, *keys: str, default: Any = None) -> Any:
+    """Extract first matching key or attribute from a mapping or object."""
+    for key in keys:
+        if isinstance(obj, Mapping):
+            if key in obj and obj[key] is not None:
+                return obj[key]
+        elif hasattr(obj, key):
+            val = getattr(obj, key)
+            if val is not None:
+                return val
+    return default
+
+
+def render_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    title: str | None = None,
+    empty_msg: str = "(none)",
+    max_col_width: int = 40,
+) -> str:
+    """Render a clean aligned plain-text table using stdlib only."""
+    lines: list[str] = []
+    if title:
+        lines.append(Style.bold(title))
+
+    str_headers = [str(h) for h in headers]
+    str_rows = [[_truncate(str(cell if cell is not None else "-"), max_col_width) for cell in r] for r in rows]
+
+    if not str_rows:
+        lines.append(f"  {Style.dim(empty_msg)}")
+        return "\n".join(lines)
+
+    widths = [len(h) for h in str_headers]
+    for r in str_rows:
+        for i, cell in enumerate(r):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(cell))
+
+    header_line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(str_headers))
+    sep_line = "  ".join("-" * widths[i] for i in range(len(str_headers)))
+    lines.append(Style.bold(header_line))
+    lines.append(Style.dim(sep_line))
+
+    for r in str_rows:
+        padded = [
+            (r[i] if i < len(r) else "").ljust(widths[i])
+            for i in range(len(str_headers))
+        ]
+        lines.append("  ".join(padded))
+    return "\n".join(lines)
+
+
+def _format_state(state: str) -> str:
+    s = (state or "unknown").lower()
+    if s in ("completed", "done", "success", "healthy", "online", "ready", "trusted"):
+        return Style.green(state)
+    if s in ("active", "running", "transferring", "sending", "receiving"):
+        return Style.cyan(state)
+    if s in ("paused", "pending", "queued", "retrying", "waiting"):
+        return Style.yellow(state)
+    if s in ("failed", "error", "cancelled", "canceled", "offline", "unhealthy"):
+        return Style.red(state)
+    return state
+
+
+def _normalize_routes(routes: Any) -> list[dict[str, Any]]:
+    if not routes:
+        return []
+    if isinstance(routes, Mapping):
+        if "engine" in routes:
+            return [dict(routes)]
+        out: list[dict[str, Any]] = []
+        for k, v in routes.items():
+            if isinstance(v, Mapping):
+                item = dict(v)
+                item.setdefault("engine", k)
+                out.append(item)
+            else:
+                out.append({"engine": k, "status": str(v)})
+        return out
+    out_list: list[dict[str, Any]] = []
+    for r in routes:
+        if isinstance(r, Mapping):
+            out_list.append(dict(r))
+        else:
+            out_list.append(
+                {
+                    "engine": _get(r, "engine", "name", default="-"),
+                    "status": _get(r, "status", default="ready" if _get(r, "available", default=True) else "unavailable"),
+                    "score": _get(r, "score"),
+                    "reason": _get(r, "reason", "note", default="-"),
+                }
+            )
+    return out_list
+
+
+def render_dashboard(
+    transfers: Iterable[Any] | None = None,
+    routes: Any = None,
+    *,
+    width: int | None = None,
+    title: str = "wormcroc dashboard",
+) -> str:
+    """Render a live progress & status dashboard for transfers and routes."""
+    term_width = width or shutil.get_terminal_size((88, 24)).columns
+    bar_line = "=" * min(max(40, term_width), 100)
+
+    transfer_list = list(transfers or [])
+    route_list = _normalize_routes(routes)
+
+    active_count = 0
+    pending_count = 0
+    done_count = 0
+    failed_count = 0
+    for t in transfer_list:
+        st = str(_get(t, "state", "status", default="pending")).lower()
+        if st in ("active", "running", "transferring", "sending", "receiving"):
+            active_count += 1
+        elif st in ("pending", "queued", "paused", "retrying"):
+            pending_count += 1
+        elif st in ("completed", "done", "success"):
+            done_count += 1
+        elif st in ("failed", "error", "cancelled", "canceled"):
+            failed_count += 1
+
+    sections: list[str] = [
+        Style.bold(title),
+        Style.dim(bar_line),
+        (
+            f"Transfers: {len(transfer_list)} total | "
+            f"{Style.cyan(f'{active_count} active')} | "
+            f"{Style.yellow(f'{pending_count} queued/paused')} | "
+            f"{Style.green(f'{done_count} done')} | "
+            f"{Style.red(f'{failed_count} failed')}"
+        ),
+        "",
+    ]
+
+    t_rows: list[list[str]] = []
+    for t in transfer_list:
+        tid = str(_get(t, "id", "transfer_id", default="-"))[:12]
+        name = str(_get(t, "file_name", "filename", "path", "source_path", default="-"))
+        direction = str(_get(t, "direction", default="-"))
+        engine = str(_get(t, "engine", default="-"))
+        state = str(_get(t, "state", "status", default="pending"))
+        prio = _get(t, "priority", default="-")
+        done_b = _get(t, "bytes_transferred", "transferred_bytes", default=0) or 0
+        total_b = _get(t, "total_bytes", "size_bytes", "file_size", default=0) or 0
+        speed = _get(t, "speed_bps", "rate_bps")
+        eta = _get(t, "eta_seconds", "eta")
+
+        prog = progress_bar(done_b, total_b, width=16) if total_b else "-"
+        size_str = f"{format_bytes(done_b)}/{format_bytes(total_b)}" if total_b else format_bytes(done_b)
+        t_rows.append(
+            [
+                tid,
+                direction,
+                name,
+                engine,
+                str(prio),
+                _format_state(state),
+                prog,
+                size_str,
+                format_speed(speed),
+                format_duration(eta),
+            ]
+        )
+
+    sections.append(
+        render_table(
+            ["ID", "DIR", "FILE", "ENGINE", "PRIO", "STATE", "PROGRESS", "SIZE", "SPEED", "ETA"],
+            t_rows,
+            title="Transfers",
+            empty_msg="no active or queued transfers",
+            max_col_width=28,
+        )
+    )
+
+    sections.append("")
+    r_rows: list[list[str]] = []
+    for r in route_list:
+        eng = str(_get(r, "engine", "name", default="-"))
+        avail = _get(r, "available")
+        status = _get(r, "status")
+        if status is None:
+            status = "ready" if avail is not False else "unavailable"
+        score = _get(r, "score")
+        latency = _get(r, "latency_ms")
+        reason = str(_get(r, "reason", "note", default="-"))
+        r_rows.append(
+            [
+                eng,
+                _format_state(str(status)),
+                f"{score:.2f}" if isinstance(score, (int, float)) else (str(score) if score is not None else "-"),
+                f"{latency:.1f}ms" if isinstance(latency, (int, float)) else "-",
+                reason,
+            ]
+        )
+
+    sections.append(
+        render_table(
+            ["ENGINE", "STATUS", "SCORE", "LATENCY", "REASON"],
+            r_rows,
+            title="Routes",
+            empty_msg="no route telemetry",
+            max_col_width=44,
+        )
+    )
+
+    return "\n".join(sections)
+
+
+def render_history(rows: Iterable[Any] | None = None) -> str:
+    """Render a formatted transfer history table."""
+    table_rows: list[list[str]] = []
+    for r in rows or []:
+        ts = str(_get(r, "created_at", "timestamp", "completed_at", default="-"))
+        tid = str(_get(r, "transfer_id", "id", default="-"))[:12]
+        direction = str(_get(r, "direction", default="-"))
+        name = str(_get(r, "file_name", "filename", "path", default="-"))
+        size_b = _get(r, "size_bytes", "total_bytes", "bytes_transferred")
+        engine = str(_get(r, "engine", default="-"))
+        state = str(_get(r, "status", "state", default="-"))
+        peer = str(_get(r, "peer", "recipient", "device_name", default="-"))
+        dur = _get(r, "duration_seconds", "duration_s")
+        table_rows.append(
+            [
+                ts,
+                tid,
+                direction,
+                name,
+                format_bytes(size_b),
+                engine,
+                _format_state(state),
+                peer,
+                format_duration(dur),
+            ]
+        )
+
+    return render_table(
+        ["TIME", "ID", "DIR", "FILE", "SIZE", "ENGINE", "STATUS", "PEER", "DURATION"],
+        table_rows,
+        title="Transfer History",
+        empty_msg="no transfer history",
+        max_col_width=32,
+    )
+
+
+def render_devices(devices: Iterable[Any] | None = None) -> str:
+    """Render a formatted discovered/trusted devices table."""
+    table_rows: list[list[str]] = []
+    for d in devices or []:
+        did = str(_get(d, "device_id", "id", default="-"))[:16]
+        name = str(_get(d, "device_name", "name", "alias", default="-"))
+        host = str(_get(d, "host", "ip", "address", default="-"))
+        port = _get(d, "port", default="-")
+        trusted = _get(d, "trusted", "is_trusted", default=False)
+        trust_str = Style.green("yes") if trusted else Style.dim("no")
+        proto = str(_get(d, "protocol", "source", "engine", default="-"))
+        seen = str(_get(d, "last_seen", "updated_at", default="-"))
+        table_rows.append([did, name, host, str(port), trust_str, proto, seen])
+
+    return render_table(
+        ["DEVICE ID", "NAME", "HOST", "PORT", "TRUSTED", "SOURCE", "LAST SEEN"],
+        table_rows,
+        title="Devices",
+        empty_msg="no devices discovered",
+        max_col_width=28,
+    )
+
+
+def live_dashboard(
+    fetch_fn: Callable[[], tuple[Iterable[Any], Any]],
+    *,
+    interval: float = 0.5,
+    max_iterations: int | None = None,
+    stream: Any = None,
+) -> None:
+    """Continuously render the dashboard to *stream* until interrupted or *max_iterations*."""
+    out = stream or sys.stdout
+    is_tty = bool(getattr(out, "isatty", lambda: False)())
+    iteration = 0
+    while max_iterations is None or iteration < max_iterations:
+        transfers, routes = fetch_fn()
+        frame = render_dashboard(transfers, routes)
+        if is_tty:
+            out.write("\033[2J\033[H")
+        out.write(frame + "\n")
+        out.flush()
+        iteration += 1
+        if max_iterations is not None and iteration >= max_iterations:
+            break
+        time.sleep(max(0.05, interval))
+
+# ==========================================================================
 # updater.py
 # ==========================================================================
 
@@ -2263,6 +10214,10 @@ COMMANDS = {
     "qr", "config",
     "handle-uri", "launch-uri", "register-handler", "handler-status",
     "doctor", "update", "menu", "help",
+    "engines", "devices", "discover", "device",
+    "queue", "pause", "resume", "cancel",
+    "verify", "benchmark", "sync", "gateway",
+    "history", "daemon", "relay",
 }
 
 EPILOG = """examples:
@@ -2297,7 +10252,7 @@ def _probe(host: str, port: int, timeout: float = 3.0) -> bool:
         return False
 
 
-def _probe_http(url: str, timeout: float = 4.0) -> bool:
+def _cli_probe_http(url: str, timeout: float = 4.0) -> bool:
     """Return True if *url* responds with HTTP 2xx/3xx."""
     try:
         req = urllib.request.Request(url, method="HEAD")
@@ -2380,8 +10335,24 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> i
             say(f"  {'OK  ' if reachable else 'WARN'} relay      relay.magic-wormhole.io:4000 {'reachable' if reachable else 'unreachable (proxy/firewall?)'}")
         for mirror in cfg.get("mirrors", []):
             m_url = mirror.rstrip("/") + "/wormcroc.py"
-            reachable = _probe_http(m_url)
+            reachable = _cli_probe_http(m_url)
             say(f"  {'OK  ' if reachable else 'WARN'} mirror     {mirror} {'reachable' if reachable else 'unreachable'}")
+
+    if getattr(args, "engines", False):
+        say("")
+        say("  " + Style.bold("Adapters, Health & Security Contracts"))
+        say(rule())
+        registry = get_default_registry()
+        for adapter in registry.all():
+            avail = adapter.is_available()
+            ver = adapter.version() if avail else None
+            health = adapter.probe_health()
+            contract = adapter.security_contract()
+            badge = Style.green("OK  ") if avail else Style.dim("--  ")
+            say(f"  {badge} {adapter.name:<11} [{adapter.kind:<8}] ver={ver or 'n/a'}  license={adapter.license_name}")
+            say(f"       health:    ok={health.get('ok', avail)}  { {k: v for k, v in health.items() if k not in ('ok', 'engine')} }")
+            say(f"       security:  enc={contract.encryption} | auth={contract.peer_auth}")
+            say(f"       integrity: {contract.integrity} | relay={contract.relay_visibility}")
 
     say(rule())
     say("  " + (Style.green("ready") if ok else Style.yellow("install the missing engine above to send files")))
@@ -2445,6 +10416,35 @@ def _announce_send(
     say("")
 
 
+def _record_send_history(
+    engine: str,
+    paths: list[str],
+    text: str | None,
+    peer: str | None,
+    size_bytes: int,
+    rc: int,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort recording of send transfer in SQLite transfer_history."""
+    try:
+        filename = (
+            "<text>"
+            if text is not None
+            else (", ".join(os.path.basename(p.rstrip(os.sep)) or p for p in paths) if paths else "")
+        )
+        record_history(
+            direction="send",
+            engine=engine,
+            peer=peer or "",
+            filename=filename,
+            size_bytes=size_bytes,
+            status="completed" if rc == 0 else "failed",
+            metadata=extra or {},
+        )
+    except Exception:
+        pass
+
+
 def do_send(
     paths: list[str],
     engine: str | None = None,
@@ -2455,11 +10455,96 @@ def do_send(
     custom_code: str | None = None,
     cfg: dict[str, Any] | None = None,
     interactive: bool = False,
+    to_target: str | None = None,
+    offline: bool = False,
+    priority: str = "normal",
+    json_output: bool = False,
 ) -> int:
     """Prepare payload, optional QR & short link, and invoke the transfer engine."""
     cfg = cfg if cfg is not None else load_config()
-    engine = select_engine(engine, cfg=cfg, interactive=interactive)
-    require_engine(engine)
+    total_size = len(text.encode("utf-8")) if text is not None else sum(path_size(p) for p in paths)
+    route_decision = None
+
+    if engine == "auto" or (to_target and not engine):
+        registry = get_default_registry()
+        route_decision = evaluate_routes(
+            registry=registry,
+            target_host=to_target,
+            file_size=total_size,
+            offline_only=offline,
+            mode="auto",
+            cfg=cfg,
+        )
+        engine = route_decision.engine
+        if not json_output:
+            say(f"  Selected: {engine}")
+            say(f"  Reason: {route_decision.reason}")
+    else:
+        engine = select_engine(engine, cfg=cfg, interactive=interactive)
+        if to_target and engine in ("croc", "wormhole", "lightning", "fsend", "localsend"):
+            registry = get_default_registry()
+            route_decision = evaluate_routes(
+                registry=registry,
+                target_host=to_target,
+                file_size=total_size,
+                offline_only=offline,
+                mode="manual",
+                preferred=engine,
+                cfg=cfg,
+            )
+
+    if engine in ("croc", "wormhole"):
+        require_engine(engine)
+    else:
+        registry = get_default_registry()
+        adapter = registry.get(engine)
+        if adapter is None or not adapter.is_available():
+            die(f"engine '{engine}' is not available")
+
+    if engine not in ("croc", "wormhole"):
+        adapter = get_default_registry().get(engine)
+        assert adapter is not None
+        send_kwargs: dict[str, Any] = {}
+        if to_target:
+            if ":" in to_target and not to_target.startswith("["):
+                h, _, p_str = to_target.rpartition(":")
+                if h and p_str.isdigit():
+                    send_kwargs["target_host"] = h
+                    send_kwargs["target_port"] = int(p_str)
+                else:
+                    send_kwargs["target_host"] = to_target
+            else:
+                send_kwargs["target_host"] = to_target
+        res = adapter.send(paths, code=custom_code, text=text, **send_kwargs)
+        rc = 0 if res.ok else 1
+        _record_send_history(
+            engine,
+            paths,
+            text,
+            to_target,
+            total_size,
+            rc,
+            extra={"priority": priority, "offline": offline, "code": res.code},
+        )
+        if json_output:
+            out: dict[str, Any] = {
+                "ok": res.ok,
+                "engine": engine,
+                "code": res.code,
+                "bytes_transferred": res.bytes_transferred,
+                "error": res.error,
+                "priority": priority,
+            }
+            if route_decision is not None:
+                out["selected"] = route_decision.engine
+                out["reason"] = route_decision.reason
+            print(json.dumps(out, indent=2))
+        else:
+            if res.ok:
+                say(f"  {Style.green('OK')}  sent via {engine}" + (f" (code: {res.code})" if res.code else ""))
+            else:
+                say(f"  {Style.red('ERR')} {res.error or 'transfer failed'}")
+        return rc
 
     tmp_zip = None
     code = custom_code or gen_code(engine)
@@ -2493,7 +10578,7 @@ def do_send(
         show_qr = True
 
     qr_res = None
-    if show_qr:
+    if show_qr and not json_output:
         qr_fmt = cfg.get("qr_format", "svg")
         save_svg = qr_fmt in ("svg", "both")
         save_png = qr_fmt in ("png", "both") or qr_png
@@ -2524,13 +10609,16 @@ def do_send(
         except Exception as exc:
             say("  " + Style.yellow(f"QR generation skipped: {exc}"))
 
-    say("")
-    say(f"  {Style.bold('wormcroc')} " + Style.dim(f"· {engine}") + "  →  " + payload)
-    _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res, payload=payload)
+    if not json_output:
+        say("")
+        say(f"  {Style.bold('wormcroc')} " + Style.dim(f"· {engine}") + "  →  " + payload)
+        _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res, payload=payload)
 
     env = dict(os.environ)
     if engine == "croc":
         cmd = ["croc", "send"]
+        if offline:
+            cmd.append("--local")
         if croc_uses_env_secret():
             env["CROC_SECRET"] = code
         else:
@@ -2551,6 +10639,28 @@ def do_send(
                 os.remove(tmp_zip)
             except OSError:
                 pass
+
+    _record_send_history(
+        engine,
+        paths,
+        text,
+        to_target,
+        total_size,
+        rc,
+        extra={"priority": priority, "offline": offline, "code": code},
+    )
+    if json_output:
+        out = {
+            "ok": rc == 0,
+            "engine": engine,
+            "code": code,
+            "returncode": rc,
+            "priority": priority,
+        }
+        if route_decision is not None:
+            out["selected"] = route_decision.engine
+            out["reason"] = route_decision.reason
+        print(json.dumps(out, indent=2))
     return rc
 
 
@@ -2768,6 +10878,258 @@ def interactive() -> int:
         say("")
 
 
+def _parse_size_spec(spec: str) -> int:
+    """Parse a size string like '10MB', '1GB', '1MB', or '1048576' into bytes."""
+    s = spec.strip().upper()
+    units = (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024), ("B", 1))
+    for suffix, mult in units:
+        if s.endswith(suffix):
+            num = s[: -len(suffix)].strip()
+            return int(float(num) * mult)
+    return int(s)
+
+
+def cmd_engines(args: argparse.Namespace) -> int:
+    """List available engines and capability matrix."""
+    reg = get_default_registry()
+    if getattr(args, "json_output", False):
+        print(json.dumps(reg.capability_matrix(), indent=2))
+    else:
+        say("")
+        say(reg.format_capability_matrix())
+        say("")
+    return 0
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    """List trusted devices."""
+    devices = list_trusted_devices()
+    if getattr(args, "json_output", False):
+        print(json.dumps(devices, indent=2))
+    else:
+        say("")
+        say(render_devices(devices))
+        say("")
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    """Discover peers on the local network."""
+    timeout = float(getattr(args, "timeout", 2.0))
+    peers = discover_devices(timeout=timeout)
+    if getattr(args, "json_output", False):
+        print(json.dumps(peers, indent=2))
+    else:
+        if not peers:
+            say("  (no peers discovered)")
+        else:
+            for p in peers:
+                say(f"  {p.get('alias') or p.get('name') or p.get('id') or 'peer'}  {p.get('host', '')}:{p.get('port', '')}  [{p.get('protocol', p.get('source', 'lan'))}]")
+    return 0
+
+
+def cmd_device(args: argparse.Namespace) -> int:
+    """Trust or revoke a device."""
+    action = getattr(args, "device_action", None)
+    dev_id = args.device_id
+    if action == "trust":
+        fp = getattr(args, "fingerprint", None) or f"manual-{dev_id}"
+        name = getattr(args, "name", "") or ""
+        res = trust_device(dev_id, fp, device_name=name)
+        say(f"  {Style.green('OK')}  trusted device {res.get('device_id', dev_id)}")
+        return 0
+    if action == "revoke":
+        revoked = revoke_device(dev_id)
+        if revoked:
+            say(f"  {Style.green('OK')}  revoked device {dev_id}")
+            return 0
+        say(f"  {Style.yellow('--')}  device {dev_id} was not actively trusted")
+        return 1
+    die("specify 'trust' or 'revoke'")
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    """List queued transfers."""
+    tq = TransferQueue()
+    rows = tq.list_queue()
+    if getattr(args, "json_output", False):
+        print(json.dumps(rows, indent=2))
+    else:
+        if not rows:
+            say("  (transfer queue is empty)")
+        else:
+            say(f"  {'ID':<16} {'STATE':<10} {'PRIO':<6} {'ENGINE':<10} {'SOURCE'}")
+            say("  " + "-" * 72)
+            for r in rows:
+                say(f"  {str(r.get('id', ''))[:15]:<16} {str(r.get('state', '')):<10} {str(r.get('priority', '')):<6} {str(r.get('engine', '')):<10} {r.get('source_path', '')}")
+    return 0
+
+
+def cmd_queue_action(action: str, transfer_id: str) -> int:
+    """Pause, resume, or cancel a queued transfer."""
+    tq = TransferQueue()
+    fn = {"pause": tq.pause, "resume": tq.resume, "cancel": tq.cancel}[action]
+    res = fn(transfer_id)
+    if res is None:
+        say(f"  {Style.yellow('MISS')} transfer {transfer_id} not found")
+        return 1
+    say(f"  {Style.green('OK')}   {transfer_id} -> {res.get('state', action)}")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Verify file integrity with BLAKE3/BLAKE2b and SHA-256."""
+    try:
+        res = verify_file(args.file)
+    except FileNotFoundError as exc:
+        die(str(exc))
+    if getattr(args, "json_output", False):
+        print(json.dumps(res, indent=2))
+    else:
+        say("")
+        say(f"  file      : {res['path']}")
+        say(f"  size      : {human_bytes(res['size_bytes'])} ({res['size_bytes']} bytes)")
+        say(f"  {res['algorithm']:<9} : {res['digest']}")
+        say(f"  sha256    : {res['sha256']}")
+        say("")
+    return 0
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    """Run local disk, hashing, and loopback benchmarks."""
+    size_bytes = _parse_size_spec(getattr(args, "size", "10MB"))
+    engines = None if getattr(args, "all", False) else ["localsend", "croc", "wormhole", "fsend", "lightning"]
+    res = run_benchmark(engines=engines, size_bytes=size_bytes)
+    if getattr(args, "json_output", False):
+        print(json.dumps(res, indent=2))
+    else:
+        say("")
+        say(res.get("summary", ""))
+        say("")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Manage Syncthing persistent sync service."""
+    adapter = SyncthingAdapter()
+    action = getattr(args, "sync_action", "status") or "status"
+    json_out = getattr(args, "json_output", False)
+    try:
+        if action == "status":
+            health = adapter.probe_health()
+            data = adapter.status() if health.get("daemon_running") else health
+        elif action == "folders":
+            data = adapter.folders()
+        elif action == "pause":
+            if not getattr(args, "folder_id", None):
+                die("folder_id is required for 'sync pause'")
+            data = adapter.pause_folder(args.folder_id)
+        elif action == "resume":
+            if not getattr(args, "folder_id", None):
+                die("folder_id is required for 'sync resume'")
+            data = adapter.resume_folder(args.folder_id)
+        else:
+            die(f"unknown sync action: {action}")
+    except Exception as exc:
+        if json_out:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        die(str(exc))
+
+    if json_out:
+        print(json.dumps(data, indent=2))
+    else:
+        say(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_gateway(args: argparse.Namespace) -> int:
+    """Manage FilePizza WebRTC gateway."""
+    adapter = FilePizzaAdapter()
+    action = getattr(args, "gateway_action", "status") or "status"
+    json_out = getattr(args, "json_output", False)
+    if action == "status":
+        data = {
+            "health": adapter.probe_health(),
+            "compose": adapter.compose_status(),
+        }
+    elif action == "up":
+        data = adapter.compose_up()
+    elif action == "down":
+        data = adapter.compose_down()
+    else:
+        die(f"unknown gateway action: {action}")
+
+    if json_out:
+        print(json.dumps(data, indent=2))
+    else:
+        say(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    """Search or export transfer history."""
+    action = getattr(args, "history_action", None)
+    json_out = getattr(args, "json_output", False)
+    if action == "export":
+        fmt = getattr(args, "format", "json") or "json"
+        payload = export_history(fmt=fmt)
+        out_path = getattr(args, "out", None)
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            say(f"  {Style.green('OK')}  exported history ({fmt}) to {out_path}")
+        else:
+            print(payload)
+        return 0
+
+    query = getattr(args, "query", "") or ""
+    rows = search_history(query=query)
+    if json_out:
+        print(json.dumps(rows, indent=2))
+    else:
+        say("")
+        say(render_history(rows))
+        say("")
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    """Start, stop, or inspect the background transfer daemon."""
+    action = getattr(args, "daemon_action", "status") or "status"
+    json_out = getattr(args, "json_output", False)
+    if action == "start":
+        data = start_daemon()
+    elif action == "stop":
+        data = stop_daemon()
+    elif action == "status":
+        data = daemon_status()
+    else:
+        die(f"unknown daemon action: {action}")
+
+    if json_out:
+        print(json.dumps(data, indent=2))
+    else:
+        say(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_relay(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> int:
+    """Check relay server reachability and latency."""
+    results = check_relays(cfg=cfg)
+    if getattr(args, "json_output", False):
+        print(json.dumps(results, indent=2))
+    else:
+        say("")
+        for r in results:
+            ok = bool(r.get("reachable"))
+            badge = Style.green("OK  ") if ok else Style.yellow("WARN")
+            lat = f"{r['latency_ms']:.1f}ms" if r.get("latency_ms") is not None else "n/a"
+            say(f"  {badge} {r.get('kind', ''):<17} {r.get('target', ''):<34} latency={lat}")
+        say("")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser."""
     p = argparse.ArgumentParser(
@@ -2783,6 +11145,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("paths", nargs="*", help="files or folders (drag & drop works)")
     sp.add_argument("--croc", dest="engine", action="store_const", const="croc", help="use croc")
     sp.add_argument("--wormhole", dest="engine", action="store_const", const="wormhole", help="use magic-wormhole")
+    sp.add_argument(
+        "--engine",
+        dest="engine",
+        choices=("auto", "croc", "wormhole", "lightning", "fsend", "localsend"),
+        help="select transfer engine or 'auto' for intelligent routing",
+    )
+    sp.add_argument("--to", dest="to_target", metavar="DEVICE_OR_HOST", help="target device or host")
+    sp.add_argument("--offline", action="store_true", help="prefer offline/LAN-only transfer routes")
+    sp.add_argument(
+        "--priority",
+        choices=("critical", "high", "normal", "low"),
+        default="normal",
+        help="transfer queue priority",
+    )
+    sp.add_argument("--json", dest="json_output", action="store_true", help="output JSON result")
     sp.add_argument("--text", metavar="MESSAGE", help="send a short text message instead of files")
     sp.add_argument("--code", metavar="CODE", help="use your own code phrase")
     sp.add_argument("--qr", dest="qr", action="store_true", default=None, help="show a QR code and save SVG")
@@ -2838,6 +11215,97 @@ def build_parser() -> argparse.ArgumentParser:
 
     dp = sub.add_parser("doctor", help="check the install, segno, clipboard, config and relays")
     dp.add_argument("--no-net", action="store_true", help="skip relay and mirror reachability probes")
+    dp.add_argument("--engines", action="store_true", help="show adapter health, versions, and security contracts")
+
+    ep = sub.add_parser("engines", help="show engine capability matrix")
+    ep.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    dvp = sub.add_parser("devices", help="list trusted devices")
+    dvp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    dsp = sub.add_parser("discover", help="discover peers on the local network")
+    dsp.add_argument("--timeout", type=float, default=2.0, help="discovery timeout in seconds")
+    dsp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    devp = sub.add_parser("device", help="trust or revoke a device")
+    devsub = devp.add_subparsers(dest="device_action")
+    dtr = devsub.add_parser("trust", help="trust a device")
+    dtr.add_argument("device_id", help="device identifier")
+    dtr.add_argument("--fingerprint", help="device public key fingerprint")
+    dtr.add_argument("--name", default="", help="friendly device name")
+    drv = devsub.add_parser("revoke", help="revoke a trusted device")
+    drv.add_argument("device_id", help="device identifier")
+
+    qup = sub.add_parser("queue", help="list queued transfers")
+    qup.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    pp = sub.add_parser("pause", help="pause a queued transfer")
+    pp.add_argument("transfer_id", help="transfer ID")
+    rsm = sub.add_parser("resume", help="resume a paused transfer")
+    rsm.add_argument("transfer_id", help="transfer ID")
+    cnp = sub.add_parser("cancel", help="cancel a queued transfer")
+    cnp.add_argument("transfer_id", help="transfer ID")
+
+    vfp = sub.add_parser("verify", help="verify file integrity (BLAKE3/BLAKE2b + SHA-256)")
+    vfp.add_argument("file", help="path to file")
+    vfp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    bmp = sub.add_parser("benchmark", help="run local disk, hashing, and loopback benchmarks")
+    bmp.add_argument("--all", action="store_true", help="benchmark all engines")
+    bmp.add_argument("--size", default="10MB", help="payload size (e.g. 1MB, 10MB, 100MB, 1GB)")
+    bmp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    syp = sub.add_parser("sync", help="manage Syncthing persistent sync service")
+    syp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    sysub = syp.add_subparsers(dest="sync_action")
+    syst = sysub.add_parser("status", help="show Syncthing status")
+    syst.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    syfl = sysub.add_parser("folders", help="list Syncthing folders")
+    syfl.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    sypause = sysub.add_parser("pause", help="pause a Syncthing folder")
+    sypause.add_argument("folder_id", help="Syncthing folder ID")
+    sypause.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    syres = sysub.add_parser("resume", help="resume a Syncthing folder")
+    syres.add_argument("folder_id", help="Syncthing folder ID")
+    syres.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    gwp = sub.add_parser("gateway", help="manage FilePizza WebRTC gateway")
+    gwp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    gwsub = gwp.add_subparsers(dest="gateway_action")
+    gwst = gwsub.add_parser("status", help="show gateway status")
+    gwst.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    gwup = gwsub.add_parser("up", help="start FilePizza gateway")
+    gwup.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    gwdn = gwsub.add_parser("down", help="stop FilePizza gateway")
+    gwdn.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    hip = sub.add_parser("history", help="search or export transfer history")
+    hip.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    hisub = hip.add_subparsers(dest="history_action")
+    hisearch = hisub.add_parser("search", help="search transfer history")
+    hisearch.add_argument("query", nargs="?", default="", help="search query")
+    hisearch.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    hiexp = hisub.add_parser("export", help="export transfer history")
+    hiexp.add_argument("--out", metavar="PATH", help="write export to file")
+    hiexp.add_argument("--format", choices=("json", "csv"), default="json", help="export format")
+
+    dmp = sub.add_parser("daemon", help="manage background transfer daemon")
+    dmp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    dmsub = dmp.add_subparsers(dest="daemon_action")
+    dmstart = dmsub.add_parser("start", help="start daemon")
+    dmstart.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    dmstop = dmsub.add_parser("stop", help="stop daemon")
+    dmstop.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    dmstat = dmsub.add_parser("status", help="show daemon status")
+    dmstat.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    rlp = sub.add_parser("relay", help="check relay reachability")
+    rlp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    rlsub = rlp.add_subparsers(dest="relay_action")
+    rlst = rlsub.add_parser("status", help="show relay status")
+    rlst.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    rlchk = rlsub.add_parser("check", help="probe relay servers")
+    rlchk.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
 
     up = sub.add_parser("update", help="update wormcroc in place with mirror fallback & SHA-256")
     up.add_argument("--force", action="store_true", help="reinstall even if version matches")
@@ -2881,6 +11349,10 @@ def main(argv: list[str] | None = None) -> int:
             custom_code=args.code,
             cfg=cfg,
             interactive=False,
+            to_target=getattr(args, "to_target", None),
+            offline=getattr(args, "offline", False),
+            priority=getattr(args, "priority", "normal"),
+            json_output=getattr(args, "json_output", False),
         )
     if cmd in ("get", "recv", "receive", "download", "fetch"):
         return do_recv(
@@ -2936,6 +11408,32 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_doctor(args, cfg=cfg)
     if cmd == "update":
         return cmd_update(args, cfg=cfg)
+    if cmd == "engines":
+        return cmd_engines(args)
+    if cmd == "devices":
+        return cmd_devices(args)
+    if cmd == "discover":
+        return cmd_discover(args)
+    if cmd == "device":
+        return cmd_device(args)
+    if cmd == "queue":
+        return cmd_queue(args)
+    if cmd in ("pause", "resume", "cancel"):
+        return cmd_queue_action(cmd, args.transfer_id)
+    if cmd == "verify":
+        return cmd_verify(args)
+    if cmd == "benchmark":
+        return cmd_benchmark(args)
+    if cmd == "sync":
+        return cmd_sync(args)
+    if cmd == "gateway":
+        return cmd_gateway(args)
+    if cmd == "history":
+        return cmd_history(args)
+    if cmd == "daemon":
+        return cmd_daemon(args)
+    if cmd == "relay":
+        return cmd_relay(args, cfg=cfg)
 
     if not sys.stdin.isatty():
         parser.print_help()

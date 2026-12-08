@@ -1,0 +1,99 @@
+# Optional FilePizza v2 browser P2P gateway for wormcroc
+#
+# Usage:
+#   docker compose up -d
+#   # With self-hosted TURN server for restrictive NATs/firewalls:
+#   docker compose --profile turn up -d
+#
+# TLS & Reverse Proxy Notes:
+#   WebRTC requires HTTPS (and WSS for signaling) in all modern browsers.
+#   By default this stack binds FilePizza to 127.0.0.1:8080 so you can place
+#   Caddy or Nginx in front with automatic Let's Encrypt TLS:
+#
+#     share.example.com {
+#       reverse_proxy 127.0.0.1:8080
+#     }
+#
+# TURN Notes (for symmetric NAT / corporate firewalls):
+#   1. Copy `.env` with:
+#        TURN_HOST=turn.example.com
+#        COTURN_SECRET=<long-random-hex-secret>
+#   2. Open UDP/TCP 3478 (STUN/TURN) and UDP 49152-49200 (relayed media)
+#      in your host firewall, or use a managed TURN provider via STUN/TURN env vars.
+
+services:
+  filepizza:
+    image: kern/filepizza:latest
+    container_name: wormcroc-filepizza
+    environment:
+      PORT: "8080"
+      NODE_ENV: "production"
+      # Optional Redis URL for multi-instance signaling:
+      # REDIS_URL: "redis://redis:6379"
+      # Optional TURN credentials (uncomment when using --profile turn):
+      # COTURN_ENABLED: "true"
+      # COTURN_HOST: "${TURN_HOST:-}"
+      # COTURN_SECRET: "${COTURN_SECRET:-}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+        reservations:
+          memory: 128M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  coturn:
+    image: coturn/coturn:latest
+    container_name: wormcroc-coturn
+    profiles: ["turn"]
+    command:
+      - "--log-file=stdout"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${COTURN_SECRET:-change-me-in-env}"
+      - "--realm=${TURN_HOST:-turn.example.com}"
+      - "--listening-port=3478"
+      - "--min-port=49152"
+      - "--max-port=49200"
+      - "--no-cli"
+      - "--no-multicast-peers"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+    ports:
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "49152-49200:49152-49200/udp"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          memory: 64M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

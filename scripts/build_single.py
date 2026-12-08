@@ -16,6 +16,7 @@ import argparse
 import ast
 import hashlib
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -28,11 +29,29 @@ OUTPUT_SUMS = ROOT / "SHA256SUMS"
 MODULE_ORDER = [
     "utils.py",
     "config.py",
+    "store.py",
+    "chunking.py",
+    "security.py",
     "engines.py",
     "shortlink.py",
     "receive.py",
     "deeplink.py",
     "qr.py",
+    "connectivity.py",
+    "adapters/base.py",
+    "adapters/croc.py",
+    "adapters/wormhole.py",
+    "adapters/fsend.py",
+    "adapters/lightning.py",
+    "adapters/localsend.py",
+    "adapters/syncthing.py",
+    "adapters/filepizza.py",
+    "adapters/__init__.py",
+    "routing.py",
+    "benchmark.py",
+    "queue_mgr.py",
+    "daemon.py",
+    "dashboard.py",
     "updater.py",
     "cli.py",
 ]
@@ -144,8 +163,69 @@ def process_module(
         for ln in range(start, end + 1):
             skip_lines.add(ln)
 
-    kept = [line for idx, line in enumerate(lines, start=1) if idx not in skip_lines]
+    # Replace any nested relative imports (`from .foo import ...` inside functions)
+    # since all module symbols live in the single-file global namespace.
+    nested_replacements: dict[int, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            start_ln = node.lineno
+            end_ln = node.end_lineno or start_ln
+            if start_ln in skip_lines:
+                continue
+            indent = lines[start_ln - 1][: len(lines[start_ln - 1]) - len(lines[start_ln - 1].lstrip())]
+            if node.module is None:
+                stmts = [
+                    f"{indent}{alias.asname or alias.name} = sys.modules[__name__]"
+                    for alias in node.names
+                    if alias.name != "*"
+                ]
+                nested_replacements[start_ln] = "\n".join(stmts) if stmts else f"{indent}pass"
+            else:
+                stmts = [
+                    f"{indent}{alias.asname} = {alias.name}"
+                    for alias in node.names
+                    if alias.asname
+                ]
+                nested_replacements[start_ln] = "\n".join(stmts) if stmts else f"{indent}pass"
+            for ln in range(start_ln + 1, end_ln + 1):
+                skip_lines.add(ln)
+
+    kept: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        if idx in skip_lines:
+            continue
+        if idx in nested_replacements:
+            kept.append(nested_replacements[idx])
+        else:
+            kept.append(line)
     body = "\n".join(kept).strip("\n")
+    return body
+
+
+def _find_colliding_private_defs(mod_paths: list[tuple[str, Path]]) -> dict[str, set[str]]:
+    """Find top-level `_private` defs/classes that appear in multiple modules."""
+    owners: dict[str, list[str]] = {}
+    for mod_name, path in mod_paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name.startswith("_") and not node.name.startswith("__"):
+                    owners.setdefault(node.name, []).append(mod_name)
+    per_mod: dict[str, set[str]] = {}
+    for sym, mods in owners.items():
+        if len(mods) > 1:
+            for mod_name in mods:
+                per_mod.setdefault(mod_name, set()).add(sym)
+    return per_mod
+
+
+def _mangle_private_defs(mod_name: str, body: str, symbols: set[str]) -> str:
+    """Rename colliding `_private` top-level symbols uniquely for *mod_name*."""
+    if not symbols:
+        return body
+    tag = re.sub(r"[^a-zA-Z0-9]+", "_", mod_name.removesuffix(".py")).strip("_")
+    for sym in sorted(symbols, key=len, reverse=True):
+        body = re.sub(rf"(?<!\.)\b{re.escape(sym)}\b", f"_{tag}_{sym.lstrip('_')}", body)
     return body
 
 
@@ -155,12 +235,19 @@ def build_amalgamation() -> str:
     plain_imports: dict[tuple[str, str | None], None] = {}
     from_imports: dict[str, dict[tuple[str, str | None], None]] = {}
 
-    sections: list[tuple[str, str]] = []
+    mod_paths: list[tuple[str, Path]] = []
     for mod_name in MODULE_ORDER:
         mod_path = PKG_DIR / mod_name
         if not mod_path.is_file():
             raise FileNotFoundError(f"Missing module: {mod_path}")
+        mod_paths.append((mod_name, mod_path))
+
+    collisions = _find_colliding_private_defs(mod_paths)
+
+    sections: list[tuple[str, str]] = []
+    for mod_name, mod_path in mod_paths:
         body = process_module(mod_path, plain_imports, from_imports)
+        body = _mangle_private_defs(mod_name, body, collisions.get(mod_name, set()))
         sections.append((mod_name, body))
 
     # Deterministic, deduplicated import block

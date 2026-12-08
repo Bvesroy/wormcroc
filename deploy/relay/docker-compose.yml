@@ -1,0 +1,129 @@
+# Self-hosted relay stack for wormcroc (croc relay + magic-wormhole mailbox & transit)
+#
+# Usage:
+#   docker compose up -d
+#
+# Point wormcroc clients at your self-hosted relays:
+#   export CROC_RELAY="your.domain.example:9009"
+#   export CROC_PASS="your-shared-relay-password"   # optional, if set below
+#   wormcroc send file.zip --relay your.domain.example:9009
+#
+# Firewall ports to open:
+#   - 9009-9013/tcp : croc relay (control + multiplexed data ports)
+#   - 4000/tcp      : magic-wormhole mailbox server (WebSocket/HTTP; terminate TLS in front)
+#   - 4001/tcp      : magic-wormhole transit relay
+#
+# TLS note:
+#   For production, place Caddy or Nginx in front of port 4000 to provide wss://
+#   (e.g. `wss://wormhole.example.com/v1`). croc uses its own PAKE+AES-GCM layer
+#   over TCP 9009-9013.
+
+services:
+  croc-relay:
+    image: schollz/croc:latest
+    container_name: wormcroc-croc-relay
+    command: ["relay", "--ports", "9009,9010,9011,9012,9013"]
+    environment:
+      # Set CROC_PASS in .env to require a shared relay password.
+      CROC_PASS: "${CROC_PASS:-}"
+    ports:
+      - "9009-9013:9009-9013"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          memory: 64M
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9009 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  wormhole-mailbox:
+    image: python:3.12-slim
+    container_name: wormcroc-wormhole-mailbox
+    command:
+      - /bin/sh
+      - -c
+      - |
+        pip install --no-cache-dir magic-wormhole-mailbox-server && \
+        twistd --nodaemon wormhole-mailbox --port=tcp:4000 --usage-db=/data/relay.sqlite
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - mailbox_data:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          memory: 64M
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 4000), 3); s.close()'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  wormhole-transit:
+    image: python:3.12-slim
+    container_name: wormcroc-wormhole-transit
+    command:
+      - /bin/sh
+      - -c
+      - |
+        pip install --no-cache-dir magic-wormhole-transit-relay && \
+        twistd --nodaemon transitrelay --port=tcp:4001
+    ports:
+      - "4001:4001"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+        reservations:
+          memory: 64M
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", 4001), 3); s.close()'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mailbox_data:

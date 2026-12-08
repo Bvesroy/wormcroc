@@ -1,0 +1,37 @@
+{
+  "version": "3.0.0",
+  "timestamp": "2026-12-09T05:30:00+05:30",
+  "host": {
+    "os": "Darwin",
+    "arch": "arm64",
+    "python": "3.13.16"
+  },
+  "pytest": {
+    "command": "/tmp/wormcroc-test-venv/bin/pytest -v",
+    "collected": 126,
+    "passed": 126,
+    "failed": 0,
+    "skipped": 0,
+    "duration_s": 77.50
+  },
+  "benchmark_10mb": {
+    "size_bytes": 10485760,
+    "total_duration_s": 0.551689,
+    "disk_write_mibs": 349.028,
+    "disk_read_mibs": 14129.283,
+    "hash_primary_alg": "blake2b",
+    "hash_primary_mibs": 1574.969,
+    "hash_sha256_mibs": 3205.599,
+    "peak_rss_mib": 69.828,
+    "cpu_total_s": 0.027549,
+    "localsend_loopback_mibs": 2142.436,
+    "localsend_verified": true
+  },
+  "platforms": {
+    "macos_arm64": "physically_tested",
+    "linux_x86_64": "unit_and_mock_tested",
+    "windows_amd64": "ci_configured_not_physically_tested",
+    "android_termux": "unit_and_mock_tested",
+    "ios": "explicitly_unsupported_for_auto_terminal"
+  }
+}

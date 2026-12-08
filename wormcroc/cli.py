@@ -13,6 +13,12 @@ import urllib.request
 from typing import Any
 
 from . import __version__
+from .adapters import FilePizzaAdapter, SyncthingAdapter, get_default_registry
+from .benchmark import run_benchmark
+from .chunking import verify_file
+from .connectivity import check_relays, discover_devices
+from .daemon import daemon_status, start_daemon, stop_daemon
+from .dashboard import render_devices, render_history
 from .deeplink import (
     handle_receive_uri,
     handler_status,
@@ -40,8 +46,12 @@ from .engines import (
     select_engine,
 )
 from .qr import cmd_qr, generate_qr
+from .queue_mgr import TransferQueue
 from .receive import do_recv
+from .routing import evaluate_routes
+from .security import list_trusted_devices, revoke_device, trust_device
 from .shortlink import canonical_url, create_short_link
+from .store import export_history, record_history, search_history
 from .updater import cmd_update
 from .utils import (
     REPO,
@@ -68,6 +78,10 @@ COMMANDS = {
     "qr", "config",
     "handle-uri", "launch-uri", "register-handler", "handler-status",
     "doctor", "update", "menu", "help",
+    "engines", "devices", "discover", "device",
+    "queue", "pause", "resume", "cancel",
+    "verify", "benchmark", "sync", "gateway",
+    "history", "daemon", "relay",
 }
 
 EPILOG = """examples:
@@ -102,7 +116,7 @@ def _probe(host: str, port: int, timeout: float = 3.0) -> bool:
         return False
 
 
-def _probe_http(url: str, timeout: float = 4.0) -> bool:
+def _cli_probe_http(url: str, timeout: float = 4.0) -> bool:
     """Return True if *url* responds with HTTP 2xx/3xx."""
     try:
         req = urllib.request.Request(url, method="HEAD")
@@ -185,8 +199,24 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> i
             say(f"  {'OK  ' if reachable else 'WARN'} relay      relay.magic-wormhole.io:4000 {'reachable' if reachable else 'unreachable (proxy/firewall?)'}")
         for mirror in cfg.get("mirrors", []):
             m_url = mirror.rstrip("/") + "/wormcroc.py"
-            reachable = _probe_http(m_url)
+            reachable = _cli_probe_http(m_url)
             say(f"  {'OK  ' if reachable else 'WARN'} mirror     {mirror} {'reachable' if reachable else 'unreachable'}")
+
+    if getattr(args, "engines", False):
+        say("")
+        say("  " + Style.bold("Adapters, Health & Security Contracts"))
+        say(rule())
+        registry = get_default_registry()
+        for adapter in registry.all():
+            avail = adapter.is_available()
+            ver = adapter.version() if avail else None
+            health = adapter.probe_health()
+            contract = adapter.security_contract()
+            badge = Style.green("OK  ") if avail else Style.dim("--  ")
+            say(f"  {badge} {adapter.name:<11} [{adapter.kind:<8}] ver={ver or 'n/a'}  license={adapter.license_name}")
+            say(f"       health:    ok={health.get('ok', avail)}  { {k: v for k, v in health.items() if k not in ('ok', 'engine')} }")
+            say(f"       security:  enc={contract.encryption} | auth={contract.peer_auth}")
+            say(f"       integrity: {contract.integrity} | relay={contract.relay_visibility}")
 
     say(rule())
     say("  " + (Style.green("ready") if ok else Style.yellow("install the missing engine above to send files")))
@@ -250,6 +280,35 @@ def _announce_send(
     say("")
 
 
+def _record_send_history(
+    engine: str,
+    paths: list[str],
+    text: str | None,
+    peer: str | None,
+    size_bytes: int,
+    rc: int,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort recording of send transfer in SQLite transfer_history."""
+    try:
+        filename = (
+            "<text>"
+            if text is not None
+            else (", ".join(os.path.basename(p.rstrip(os.sep)) or p for p in paths) if paths else "")
+        )
+        record_history(
+            direction="send",
+            engine=engine,
+            peer=peer or "",
+            filename=filename,
+            size_bytes=size_bytes,
+            status="completed" if rc == 0 else "failed",
+            metadata=extra or {},
+        )
+    except Exception:
+        pass
+
+
 def do_send(
     paths: list[str],
     engine: str | None = None,
@@ -260,11 +319,96 @@ def do_send(
     custom_code: str | None = None,
     cfg: dict[str, Any] | None = None,
     interactive: bool = False,
+    to_target: str | None = None,
+    offline: bool = False,
+    priority: str = "normal",
+    json_output: bool = False,
 ) -> int:
     """Prepare payload, optional QR & short link, and invoke the transfer engine."""
     cfg = cfg if cfg is not None else load_config()
-    engine = select_engine(engine, cfg=cfg, interactive=interactive)
-    require_engine(engine)
+    total_size = len(text.encode("utf-8")) if text is not None else sum(path_size(p) for p in paths)
+    route_decision = None
+
+    if engine == "auto" or (to_target and not engine):
+        registry = get_default_registry()
+        route_decision = evaluate_routes(
+            registry=registry,
+            target_host=to_target,
+            file_size=total_size,
+            offline_only=offline,
+            mode="auto",
+            cfg=cfg,
+        )
+        engine = route_decision.engine
+        if not json_output:
+            say(f"  Selected: {engine}")
+            say(f"  Reason: {route_decision.reason}")
+    else:
+        engine = select_engine(engine, cfg=cfg, interactive=interactive)
+        if to_target and engine in ("croc", "wormhole", "lightning", "fsend", "localsend"):
+            registry = get_default_registry()
+            route_decision = evaluate_routes(
+                registry=registry,
+                target_host=to_target,
+                file_size=total_size,
+                offline_only=offline,
+                mode="manual",
+                preferred=engine,
+                cfg=cfg,
+            )
+
+    if engine in ("croc", "wormhole"):
+        require_engine(engine)
+    else:
+        registry = get_default_registry()
+        adapter = registry.get(engine)
+        if adapter is None or not adapter.is_available():
+            die(f"engine '{engine}' is not available")
+
+    if engine not in ("croc", "wormhole"):
+        adapter = get_default_registry().get(engine)
+        assert adapter is not None
+        send_kwargs: dict[str, Any] = {}
+        if to_target:
+            if ":" in to_target and not to_target.startswith("["):
+                h, _, p_str = to_target.rpartition(":")
+                if h and p_str.isdigit():
+                    send_kwargs["target_host"] = h
+                    send_kwargs["target_port"] = int(p_str)
+                else:
+                    send_kwargs["target_host"] = to_target
+            else:
+                send_kwargs["target_host"] = to_target
+        res = adapter.send(paths, code=custom_code, text=text, **send_kwargs)
+        rc = 0 if res.ok else 1
+        _record_send_history(
+            engine,
+            paths,
+            text,
+            to_target,
+            total_size,
+            rc,
+            extra={"priority": priority, "offline": offline, "code": res.code},
+        )
+        if json_output:
+            out: dict[str, Any] = {
+                "ok": res.ok,
+                "engine": engine,
+                "code": res.code,
+                "bytes_transferred": res.bytes_transferred,
+                "error": res.error,
+                "priority": priority,
+            }
+            if route_decision is not None:
+                out["selected"] = route_decision.engine
+                out["reason"] = route_decision.reason
+            print(json.dumps(out, indent=2))
+        else:
+            if res.ok:
+                say(f"  {Style.green('OK')}  sent via {engine}" + (f" (code: {res.code})" if res.code else ""))
+            else:
+                say(f"  {Style.red('ERR')} {res.error or 'transfer failed'}")
+        return rc
 
     tmp_zip = None
     code = custom_code or gen_code(engine)
@@ -298,7 +442,7 @@ def do_send(
         show_qr = True
 
     qr_res = None
-    if show_qr:
+    if show_qr and not json_output:
         qr_fmt = cfg.get("qr_format", "svg")
         save_svg = qr_fmt in ("svg", "both")
         save_png = qr_fmt in ("png", "both") or qr_png
@@ -329,13 +473,16 @@ def do_send(
         except Exception as exc:
             say("  " + Style.yellow(f"QR generation skipped: {exc}"))
 
-    say("")
-    say(f"  {Style.bold('wormcroc')} " + Style.dim(f"· {engine}") + "  →  " + payload)
-    _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res, payload=payload)
+    if not json_output:
+        say("")
+        say(f"  {Style.bold('wormcroc')} " + Style.dim(f"· {engine}") + "  →  " + payload)
+        _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res, payload=payload)
 
     env = dict(os.environ)
     if engine == "croc":
         cmd = ["croc", "send"]
+        if offline:
+            cmd.append("--local")
         if croc_uses_env_secret():
             env["CROC_SECRET"] = code
         else:
@@ -356,6 +503,28 @@ def do_send(
                 os.remove(tmp_zip)
             except OSError:
                 pass
+
+    _record_send_history(
+        engine,
+        paths,
+        text,
+        to_target,
+        total_size,
+        rc,
+        extra={"priority": priority, "offline": offline, "code": code},
+    )
+    if json_output:
+        out = {
+            "ok": rc == 0,
+            "engine": engine,
+            "code": code,
+            "returncode": rc,
+            "priority": priority,
+        }
+        if route_decision is not None:
+            out["selected"] = route_decision.engine
+            out["reason"] = route_decision.reason
+        print(json.dumps(out, indent=2))
     return rc
 
 
@@ -573,6 +742,258 @@ def interactive() -> int:
         say("")
 
 
+def _parse_size_spec(spec: str) -> int:
+    """Parse a size string like '10MB', '1GB', '1MB', or '1048576' into bytes."""
+    s = spec.strip().upper()
+    units = (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024), ("B", 1))
+    for suffix, mult in units:
+        if s.endswith(suffix):
+            num = s[: -len(suffix)].strip()
+            return int(float(num) * mult)
+    return int(s)
+
+
+def cmd_engines(args: argparse.Namespace) -> int:
+    """List available engines and capability matrix."""
+    reg = get_default_registry()
+    if getattr(args, "json_output", False):
+        print(json.dumps(reg.capability_matrix(), indent=2))
+    else:
+        say("")
+        say(reg.format_capability_matrix())
+        say("")
+    return 0
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    """List trusted devices."""
+    devices = list_trusted_devices()
+    if getattr(args, "json_output", False):
+        print(json.dumps(devices, indent=2))
+    else:
+        say("")
+        say(render_devices(devices))
+        say("")
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    """Discover peers on the local network."""
+    timeout = float(getattr(args, "timeout", 2.0))
+    peers = discover_devices(timeout=timeout)
+    if getattr(args, "json_output", False):
+        print(json.dumps(peers, indent=2))
+    else:
+        if not peers:
+            say("  (no peers discovered)")
+        else:
+            for p in peers:
+                say(f"  {p.get('alias') or p.get('name') or p.get('id') or 'peer'}  {p.get('host', '')}:{p.get('port', '')}  [{p.get('protocol', p.get('source', 'lan'))}]")
+    return 0
+
+
+def cmd_device(args: argparse.Namespace) -> int:
+    """Trust or revoke a device."""
+    action = getattr(args, "device_action", None)
+    dev_id = args.device_id
+    if action == "trust":
+        fp = getattr(args, "fingerprint", None) or f"manual-{dev_id}"
+        name = getattr(args, "name", "") or ""
+        res = trust_device(dev_id, fp, device_name=name)
+        say(f"  {Style.green('OK')}  trusted device {res.get('device_id', dev_id)}")
+        return 0
+    if action == "revoke":
+        revoked = revoke_device(dev_id)
+        if revoked:
+            say(f"  {Style.green('OK')}  revoked device {dev_id}")
+            return 0
+        say(f"  {Style.yellow('--')}  device {dev_id} was not actively trusted")
+        return 1
+    die("specify 'trust' or 'revoke'")
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    """List queued transfers."""
+    tq = TransferQueue()
+    rows = tq.list_queue()
+    if getattr(args, "json_output", False):
+        print(json.dumps(rows, indent=2))
+    else:
+        if not rows:
+            say("  (transfer queue is empty)")
+        else:
+            say(f"  {'ID':<16} {'STATE':<10} {'PRIO':<6} {'ENGINE':<10} {'SOURCE'}")
+            say("  " + "-" * 72)
+            for r in rows:
+                say(f"  {str(r.get('id', ''))[:15]:<16} {str(r.get('state', '')):<10} {str(r.get('priority', '')):<6} {str(r.get('engine', '')):<10} {r.get('source_path', '')}")
+    return 0
+
+
+def cmd_queue_action(action: str, transfer_id: str) -> int:
+    """Pause, resume, or cancel a queued transfer."""
+    tq = TransferQueue()
+    fn = {"pause": tq.pause, "resume": tq.resume, "cancel": tq.cancel}[action]
+    res = fn(transfer_id)
+    if res is None:
+        say(f"  {Style.yellow('MISS')} transfer {transfer_id} not found")
+        return 1
+    say(f"  {Style.green('OK')}   {transfer_id} -> {res.get('state', action)}")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Verify file integrity with BLAKE3/BLAKE2b and SHA-256."""
+    try:
+        res = verify_file(args.file)
+    except FileNotFoundError as exc:
+        die(str(exc))
+    if getattr(args, "json_output", False):
+        print(json.dumps(res, indent=2))
+    else:
+        say("")
+        say(f"  file      : {res['path']}")
+        say(f"  size      : {human_bytes(res['size_bytes'])} ({res['size_bytes']} bytes)")
+        say(f"  {res['algorithm']:<9} : {res['digest']}")
+        say(f"  sha256    : {res['sha256']}")
+        say("")
+    return 0
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    """Run local disk, hashing, and loopback benchmarks."""
+    size_bytes = _parse_size_spec(getattr(args, "size", "10MB"))
+    engines = None if getattr(args, "all", False) else ["localsend", "croc", "wormhole", "fsend", "lightning"]
+    res = run_benchmark(engines=engines, size_bytes=size_bytes)
+    if getattr(args, "json_output", False):
+        print(json.dumps(res, indent=2))
+    else:
+        say("")
+        say(res.get("summary", ""))
+        say("")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Manage Syncthing persistent sync service."""
+    adapter = SyncthingAdapter()
+    action = getattr(args, "sync_action", "status") or "status"
+    json_out = getattr(args, "json_output", False)
+    try:
+        if action == "status":
+            health = adapter.probe_health()
+            data = adapter.status() if health.get("daemon_running") else health
+        elif action == "folders":
+            data = adapter.folders()
+        elif action == "pause":
+            if not getattr(args, "folder_id", None):
+                die("folder_id is required for 'sync pause'")
+            data = adapter.pause_folder(args.folder_id)
+        elif action == "resume":
+            if not getattr(args, "folder_id", None):
+                die("folder_id is required for 'sync resume'")
+            data = adapter.resume_folder(args.folder_id)
+        else:
+            die(f"unknown sync action: {action}")
+    except Exception as exc:
+        if json_out:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        die(str(exc))
+
+    if json_out:
+        print(json.dumps(data, indent=2))
+    else:
+        say(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_gateway(args: argparse.Namespace) -> int:
+    """Manage FilePizza WebRTC gateway."""
+    adapter = FilePizzaAdapter()
+    action = getattr(args, "gateway_action", "status") or "status"
+    json_out = getattr(args, "json_output", False)
+    if action == "status":
+        data = {
+            "health": adapter.probe_health(),
+            "compose": adapter.compose_status(),
+        }
+    elif action == "up":
+        data = adapter.compose_up()
+    elif action == "down":
+        data = adapter.compose_down()
+    else:
+        die(f"unknown gateway action: {action}")
+
+    if json_out:
+        print(json.dumps(data, indent=2))
+    else:
+        say(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    """Search or export transfer history."""
+    action = getattr(args, "history_action", None)
+    json_out = getattr(args, "json_output", False)
+    if action == "export":
+        fmt = getattr(args, "format", "json") or "json"
+        payload = export_history(fmt=fmt)
+        out_path = getattr(args, "out", None)
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            say(f"  {Style.green('OK')}  exported history ({fmt}) to {out_path}")
+        else:
+            print(payload)
+        return 0
+
+    query = getattr(args, "query", "") or ""
+    rows = search_history(query=query)
+    if json_out:
+        print(json.dumps(rows, indent=2))
+    else:
+        say("")
+        say(render_history(rows))
+        say("")
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    """Start, stop, or inspect the background transfer daemon."""
+    action = getattr(args, "daemon_action", "status") or "status"
+    json_out = getattr(args, "json_output", False)
+    if action == "start":
+        data = start_daemon()
+    elif action == "stop":
+        data = stop_daemon()
+    elif action == "status":
+        data = daemon_status()
+    else:
+        die(f"unknown daemon action: {action}")
+
+    if json_out:
+        print(json.dumps(data, indent=2))
+    else:
+        say(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_relay(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> int:
+    """Check relay server reachability and latency."""
+    results = check_relays(cfg=cfg)
+    if getattr(args, "json_output", False):
+        print(json.dumps(results, indent=2))
+    else:
+        say("")
+        for r in results:
+            ok = bool(r.get("reachable"))
+            badge = Style.green("OK  ") if ok else Style.yellow("WARN")
+            lat = f"{r['latency_ms']:.1f}ms" if r.get("latency_ms") is not None else "n/a"
+            say(f"  {badge} {r.get('kind', ''):<17} {r.get('target', ''):<34} latency={lat}")
+        say("")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser."""
     p = argparse.ArgumentParser(
@@ -588,6 +1009,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("paths", nargs="*", help="files or folders (drag & drop works)")
     sp.add_argument("--croc", dest="engine", action="store_const", const="croc", help="use croc")
     sp.add_argument("--wormhole", dest="engine", action="store_const", const="wormhole", help="use magic-wormhole")
+    sp.add_argument(
+        "--engine",
+        dest="engine",
+        choices=("auto", "croc", "wormhole", "lightning", "fsend", "localsend"),
+        help="select transfer engine or 'auto' for intelligent routing",
+    )
+    sp.add_argument("--to", dest="to_target", metavar="DEVICE_OR_HOST", help="target device or host")
+    sp.add_argument("--offline", action="store_true", help="prefer offline/LAN-only transfer routes")
+    sp.add_argument(
+        "--priority",
+        choices=("critical", "high", "normal", "low"),
+        default="normal",
+        help="transfer queue priority",
+    )
+    sp.add_argument("--json", dest="json_output", action="store_true", help="output JSON result")
     sp.add_argument("--text", metavar="MESSAGE", help="send a short text message instead of files")
     sp.add_argument("--code", metavar="CODE", help="use your own code phrase")
     sp.add_argument("--qr", dest="qr", action="store_true", default=None, help="show a QR code and save SVG")
@@ -643,6 +1079,97 @@ def build_parser() -> argparse.ArgumentParser:
 
     dp = sub.add_parser("doctor", help="check the install, segno, clipboard, config and relays")
     dp.add_argument("--no-net", action="store_true", help="skip relay and mirror reachability probes")
+    dp.add_argument("--engines", action="store_true", help="show adapter health, versions, and security contracts")
+
+    ep = sub.add_parser("engines", help="show engine capability matrix")
+    ep.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    dvp = sub.add_parser("devices", help="list trusted devices")
+    dvp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    dsp = sub.add_parser("discover", help="discover peers on the local network")
+    dsp.add_argument("--timeout", type=float, default=2.0, help="discovery timeout in seconds")
+    dsp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    devp = sub.add_parser("device", help="trust or revoke a device")
+    devsub = devp.add_subparsers(dest="device_action")
+    dtr = devsub.add_parser("trust", help="trust a device")
+    dtr.add_argument("device_id", help="device identifier")
+    dtr.add_argument("--fingerprint", help="device public key fingerprint")
+    dtr.add_argument("--name", default="", help="friendly device name")
+    drv = devsub.add_parser("revoke", help="revoke a trusted device")
+    drv.add_argument("device_id", help="device identifier")
+
+    qup = sub.add_parser("queue", help="list queued transfers")
+    qup.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    pp = sub.add_parser("pause", help="pause a queued transfer")
+    pp.add_argument("transfer_id", help="transfer ID")
+    rsm = sub.add_parser("resume", help="resume a paused transfer")
+    rsm.add_argument("transfer_id", help="transfer ID")
+    cnp = sub.add_parser("cancel", help="cancel a queued transfer")
+    cnp.add_argument("transfer_id", help="transfer ID")
+
+    vfp = sub.add_parser("verify", help="verify file integrity (BLAKE3/BLAKE2b + SHA-256)")
+    vfp.add_argument("file", help="path to file")
+    vfp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    bmp = sub.add_parser("benchmark", help="run local disk, hashing, and loopback benchmarks")
+    bmp.add_argument("--all", action="store_true", help="benchmark all engines")
+    bmp.add_argument("--size", default="10MB", help="payload size (e.g. 1MB, 10MB, 100MB, 1GB)")
+    bmp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    syp = sub.add_parser("sync", help="manage Syncthing persistent sync service")
+    syp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    sysub = syp.add_subparsers(dest="sync_action")
+    syst = sysub.add_parser("status", help="show Syncthing status")
+    syst.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    syfl = sysub.add_parser("folders", help="list Syncthing folders")
+    syfl.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    sypause = sysub.add_parser("pause", help="pause a Syncthing folder")
+    sypause.add_argument("folder_id", help="Syncthing folder ID")
+    sypause.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    syres = sysub.add_parser("resume", help="resume a Syncthing folder")
+    syres.add_argument("folder_id", help="Syncthing folder ID")
+    syres.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    gwp = sub.add_parser("gateway", help="manage FilePizza WebRTC gateway")
+    gwp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    gwsub = gwp.add_subparsers(dest="gateway_action")
+    gwst = gwsub.add_parser("status", help="show gateway status")
+    gwst.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    gwup = gwsub.add_parser("up", help="start FilePizza gateway")
+    gwup.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    gwdn = gwsub.add_parser("down", help="stop FilePizza gateway")
+    gwdn.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    hip = sub.add_parser("history", help="search or export transfer history")
+    hip.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    hisub = hip.add_subparsers(dest="history_action")
+    hisearch = hisub.add_parser("search", help="search transfer history")
+    hisearch.add_argument("query", nargs="?", default="", help="search query")
+    hisearch.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    hiexp = hisub.add_parser("export", help="export transfer history")
+    hiexp.add_argument("--out", metavar="PATH", help="write export to file")
+    hiexp.add_argument("--format", choices=("json", "csv"), default="json", help="export format")
+
+    dmp = sub.add_parser("daemon", help="manage background transfer daemon")
+    dmp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    dmsub = dmp.add_subparsers(dest="daemon_action")
+    dmstart = dmsub.add_parser("start", help="start daemon")
+    dmstart.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    dmstop = dmsub.add_parser("stop", help="stop daemon")
+    dmstop.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    dmstat = dmsub.add_parser("status", help="show daemon status")
+    dmstat.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+
+    rlp = sub.add_parser("relay", help="check relay reachability")
+    rlp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    rlsub = rlp.add_subparsers(dest="relay_action")
+    rlst = rlsub.add_parser("status", help="show relay status")
+    rlst.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
+    rlchk = rlsub.add_parser("check", help="probe relay servers")
+    rlchk.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
 
     up = sub.add_parser("update", help="update wormcroc in place with mirror fallback & SHA-256")
     up.add_argument("--force", action="store_true", help="reinstall even if version matches")
@@ -686,6 +1213,10 @@ def main(argv: list[str] | None = None) -> int:
             custom_code=args.code,
             cfg=cfg,
             interactive=False,
+            to_target=getattr(args, "to_target", None),
+            offline=getattr(args, "offline", False),
+            priority=getattr(args, "priority", "normal"),
+            json_output=getattr(args, "json_output", False),
         )
     if cmd in ("get", "recv", "receive", "download", "fetch"):
         return do_recv(
@@ -741,6 +1272,32 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_doctor(args, cfg=cfg)
     if cmd == "update":
         return cmd_update(args, cfg=cfg)
+    if cmd == "engines":
+        return cmd_engines(args)
+    if cmd == "devices":
+        return cmd_devices(args)
+    if cmd == "discover":
+        return cmd_discover(args)
+    if cmd == "device":
+        return cmd_device(args)
+    if cmd == "queue":
+        return cmd_queue(args)
+    if cmd in ("pause", "resume", "cancel"):
+        return cmd_queue_action(cmd, args.transfer_id)
+    if cmd == "verify":
+        return cmd_verify(args)
+    if cmd == "benchmark":
+        return cmd_benchmark(args)
+    if cmd == "sync":
+        return cmd_sync(args)
+    if cmd == "gateway":
+        return cmd_gateway(args)
+    if cmd == "history":
+        return cmd_history(args)
+    if cmd == "daemon":
+        return cmd_daemon(args)
+    if cmd == "relay":
+        return cmd_relay(args, cfg=cfg)
 
     if not sys.stdin.isatty():
         parser.print_help()

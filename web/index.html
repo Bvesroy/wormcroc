@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>wormcroc — Receive Transfer</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #192133;
+      --border: #263147;
+      --text: #eef2ff;
+      --muted: #9aa7c2;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --accent-text: #06131f;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --code-bg: #090d14;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f6fb;
+        --surface: #ffffff;
+        --surface-2: #f8fafc;
+        --border: #dce3ef;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --accent-hover: #0369a1;
+        --accent-text: #ffffff;
+        --ok: #059669;
+        --warn: #b45309;
+        --err: #dc2626;
+        --code-bg: #f1f5f9;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 660px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.01em;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.45rem;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    p {
+      margin: 0 0 14px;
+      color: var(--muted);
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+      margin: 18px 0;
+    }
+
+    .meta-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    .meta-label {
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .meta-value {
+      font-family: var(--mono);
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--text);
+      word-break: break-all;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 20px 0 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 20px;
+      border-radius: 10px;
+      font-size: 0.96rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--accent);
+    }
+
+    .notice {
+      font-size: 0.88rem;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      margin: 14px 0;
+    }
+
+    .notice-warn {
+      border-color: rgba(251, 191, 36, 0.4);
+      color: var(--text);
+    }
+
+    .notice-err {
+      border-color: rgba(248, 113, 113, 0.45);
+      color: var(--err);
+    }
+
+    .section {
+      margin-top: 24px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+    }
+
+    .section-title {
+      font-size: 0.95rem;
+      font-weight: 600;
+      margin: 0 0 10px;
+      color: var(--text);
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .tab {
+      background: var(--surface-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .tab[aria-selected="true"] {
+      background: var(--accent);
+      color: var(--accent-text);
+      border-color: var(--accent);
+    }
+
+    .cmd-box {
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+
+    .cmd-text {
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      align-self: center;
+      margin: 0;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .footer {
+      margin-top: 16px;
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .footer a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .footer a:hover {
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <section class="card" id="app-card">
+      <div class="brand">
+        <div class="brand-title">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/>
+            <rect x="14" y="3" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/>
+            <path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 18v3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span>wormcroc</span>
+        </div>
+        <span class="badge" id="os-badge">Detecting OS…</span>
+      </div>
+
+      <!-- Error State -->
+      <div id="error-view" class="hidden" role="alert">
+        <h1>Invalid Transfer Link</h1>
+        <p id="error-reason">The transfer parameters in this link are missing or malformed.</p>
+        <div class="notice notice-err">
+          Expected format: <code>#engine=croc&amp;code=42-alpha-bravo&amp;v=1</code> (engine must be <code>croc</code> or <code>wormhole</code>, and code must match <code>^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){1,12}$</code>).
+        </div>
+      </div>
+
+      <!-- Valid Transfer State -->
+      <div id="transfer-view" class="hidden">
+        <h1 id="main-heading">Open in wormcroc</h1>
+        <p id="main-subtitle">Ready to receive your encrypted peer-to-peer transfer.</p>
+
+        <div class="meta-grid">
+          <div class="meta-item">
+            <div class="meta-label">Engine</div>
+            <div class="meta-value" id="meta-engine">—</div>
+          </div>
+          <div class="meta-item">
+            <div class="meta-label">Transfer Code</div>
+            <div class="meta-value" id="meta-code">—</div>
+          </div>
+          <div class="meta-item hidden" id="meta-type-wrap">
+            <div class="meta-label">Type</div>
+            <div class="meta-value" id="meta-type">—</div>
+          </div>
+        </div>
+
+        <!-- Desktop / Android Actions -->
+        <div id="desktop-actions">
+          <div class="actions">
+            <a class="btn btn-primary" id="open-app-btn" href="#">Open in wormcroc</a>
+            <a class="btn btn-secondary hidden" id="croc-web-btn" href="#" rel="noopener noreferrer">Open in getcroc.com</a>
+          </div>
+          <div class="notice" id="browser-note">
+            Your browser may ask for confirmation to open an external application. If <strong>wormcroc</strong> does not open, install it below or run the fallback command in your terminal.
+          </div>
+        </div>
+
+        <!-- iOS Explicit Limitation -->
+        <div id="ios-view" class="hidden">
+          <div class="notice notice-warn">
+            <strong>iOS limitation:</strong> iOS does not provide a compatible terminal environment for automatic <code>wormcroc</code> execution, so <code>wormcroc://</code> links cannot launch a terminal receiver on iPhone or iPad.
+          </div>
+          <div class="actions" id="ios-actions">
+            <a class="btn btn-primary hidden" id="ios-croc-web-btn" href="#" rel="noopener noreferrer">Receive via getcroc.com</a>
+          </div>
+          <p id="ios-alt-text">
+            Alternatively, receive this transfer on a Mac, Linux, Windows, or Android (Termux) device using the command below.
+          </p>
+        </div>
+
+        <!-- Fallback Command -->
+        <div class="section">
+          <div class="section-title">Terminal Fallback Command</div>
+          <div class="cmd-box">
+            <code class="cmd-text" id="fallback-cmd">wormcroc get</code>
+            <button type="button" class="copy-btn" data-copy-target="fallback-cmd">Copy</button>
+          </div>
+          <p id="croc-web-note" class="hidden">
+            Croc browser fallback: <a id="croc-web-link" href="#" rel="noopener noreferrer"></a>
+          </p>
+        </div>
+
+        <!-- Platform-Specific Install Instructions -->
+        <div class="section">
+          <div class="section-title">Don't have wormcroc installed yet?</div>
+          <div class="tabs" role="tablist" aria-label="Operating system install instructions">
+            <button type="button" class="tab" role="tab" data-os="macOS">macOS</button>
+            <button type="button" class="tab" role="tab" data-os="Linux">Linux</button>
+            <button type="button" class="tab" role="tab" data-os="Windows">Windows</button>
+            <button type="button" class="tab" role="tab" data-os="Android">Android (Termux)</button>
+            <button type="button" class="tab" role="tab" data-os="iOS">iOS</button>
+          </div>
+          <div id="install-panel">
+            <p id="install-desc"></p>
+            <div class="cmd-box" id="install-cmd-box">
+              <code class="cmd-text" id="install-cmd"></code>
+              <button type="button" class="copy-btn" data-copy-target="install-cmd">Copy</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      Powered by <a href="https://github.com/Bvesroy/wormcroc" rel="noopener noreferrer">wormcroc</a> · Transfer codes stay in the URL fragment and are not sent to the server.
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var ALLOWED_ENGINES = { croc: true, wormhole: true };
+      var ALLOWED_TYPES = { file: true, text: true, folder: true };
+      var CODE_RE = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){1,12}$/;
+
+      var INSTALL_INFO = {
+        macOS: {
+          desc: "Install wormcroc and register the macOS URL handler with one command:",
+          cmd: "curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh"
+        },
+        Linux: {
+          desc: "Install wormcroc and register the xdg-mime URL handler with one command:",
+          cmd: "curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh"
+        },
+        Windows: {
+          desc: "Run in PowerShell to install wormcroc and register the wormcroc:// protocol handler:",
+          cmd: "irm https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.ps1 | iex"
+        },
+        Android: {
+          desc: "In Termux, install curl & python, then run the installer (enable allow-external-apps for deep links):",
+          cmd: "pkg update && pkg install -y curl python && curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh"
+        },
+        iOS: {
+          desc: "iOS does not support automatic wormcroc terminal execution. Use getcroc.com (for croc transfers) or receive on Mac, Linux, Windows, or Android.",
+          cmd: ""
+        }
+      };
+
+      function detectOS() {
+        var ua = navigator.userAgent || "";
+        var maxTouch = navigator.maxTouchPoints || 0;
+        if (/iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && maxTouch > 1)) {
+          return "iOS";
+        }
+        if (/Android/i.test(ua)) {
+          return "Android";
+        }
+        if (/Macintosh|Mac OS X/i.test(ua)) {
+          return "macOS";
+        }
+        if (/Windows/i.test(ua)) {
+          return "Windows";
+        }
+        return "Linux";
+      }
+
+      function parseParams() {
+        var rawHash = (window.location.hash || "").replace(/^#\??/, "");
+        var rawSearch = (window.location.search || "").replace(/^\?/, "");
+        var source = rawHash ? rawHash : rawSearch;
+        if (!source) {
+          return { error: "No transfer parameters found in the URL." };
+        }
+
+        var params = new URLSearchParams(source);
+        var engines = params.getAll("engine");
+        var codes = params.getAll("code");
+        var versions = params.getAll("v");
+        var types = params.getAll("type");
+
+        if (engines.length !== 1 || codes.length !== 1) {
+          return { error: "Both engine and code must be provided exactly once." };
+        }
+
+        var engine = engines[0];
+        var code = codes[0];
+        var version = versions.length ? versions[0] : "1";
+        var transferType = types.length ? types[0] : "";
+
+        if (!Object.prototype.hasOwnProperty.call(ALLOWED_ENGINES, engine)) {
+          return { error: "Unsupported transfer engine. Expected 'croc' or 'wormhole'." };
+        }
+        if (!CODE_RE.test(code)) {
+          return { error: "Malformed transfer code. Only alphanumeric segments separated by hyphens are allowed." };
+        }
+        if (versions.length > 1 || version !== "1") {
+          return { error: "Unsupported link version." };
+        }
+        if (types.length > 1 || (transferType && !Object.prototype.hasOwnProperty.call(ALLOWED_TYPES, transferType))) {
+          return { error: "Invalid transfer type." };
+        }
+
+        return {
+          engine: engine,
+          code: code,
+          v: version,
+          type: transferType
+        };
+      }
+
+      function selectInstallTab(osName) {
+        var key = Object.prototype.hasOwnProperty.call(INSTALL_INFO, osName) ? osName : "Linux";
+        var info = INSTALL_INFO[key];
+        var tabs = document.querySelectorAll(".tab[data-os]");
+        for (var i = 0; i < tabs.length; i++) {
+          tabs[i].setAttribute("aria-selected", tabs[i].getAttribute("data-os") === key ? "true" : "false");
+        }
+        document.getElementById("install-desc").textContent = info.desc;
+        var cmdBox = document.getElementById("install-cmd-box");
+        var cmdEl = document.getElementById("install-cmd");
+        if (info.cmd) {
+          cmdEl.textContent = info.cmd;
+          cmdBox.classList.remove("hidden");
+        } else {
+          cmdEl.textContent = "";
+          cmdBox.classList.add("hidden");
+        }
+      }
+
+      function wireCopyButtons() {
+        var buttons = document.querySelectorAll(".copy-btn[data-copy-target]");
+        for (var i = 0; i < buttons.length; i++) {
+          buttons[i].addEventListener("click", function (ev) {
+            var btn = ev.currentTarget;
+            var targetId = btn.getAttribute("data-copy-target");
+            var el = document.getElementById(targetId);
+            if (!el) return;
+            var text = el.textContent || "";
+            if (!text) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(function () {
+                var prev = btn.textContent;
+                btn.textContent = "Copied";
+                setTimeout(function () { btn.textContent = prev; }, 1500);
+              }).catch(function () {});
+            }
+          });
+        }
+      }
+
+      var os = detectOS();
+      document.getElementById("os-badge").textContent = "Detected: " + os;
+
+      var tabs = document.querySelectorAll(".tab[data-os]");
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].addEventListener("click", function (ev) {
+          selectInstallTab(ev.currentTarget.getAttribute("data-os"));
+        });
+      }
+      wireCopyButtons();
+
+      var parsed = parseParams();
+      if (parsed.error) {
+        document.getElementById("error-reason").textContent = parsed.error;
+        document.getElementById("error-view").classList.remove("hidden");
+        return;
+      }
+
+      var deepLink = "wormcroc://receive?engine=" + encodeURIComponent(parsed.engine) +
+        "&code=" + encodeURIComponent(parsed.code) +
+        "&v=1" +
+        (parsed.type ? "&type=" + encodeURIComponent(parsed.type) : "");
+
+      document.getElementById("meta-engine").textContent = parsed.engine;
+      document.getElementById("meta-code").textContent = parsed.code;
+      if (parsed.type) {
+        document.getElementById("meta-type").textContent = parsed.type;
+        document.getElementById("meta-type-wrap").classList.remove("hidden");
+      }
+
+      document.getElementById("fallback-cmd").textContent = "wormcroc get " + parsed.code;
+
+      var crocWebUrl = parsed.engine === "croc"
+        ? "https://getcroc.com/?code=" + encodeURIComponent(parsed.code)
+        : "";
+
+      if (crocWebUrl) {
+        var crocLink = document.getElementById("croc-web-link");
+        crocLink.href = crocWebUrl;
+        crocLink.textContent = crocWebUrl;
+        document.getElementById("croc-web-note").classList.remove("hidden");
+      }
+
+      document.getElementById("transfer-view").classList.remove("hidden");
+      selectInstallTab(os);
+
+      if (os === "iOS") {
+        document.getElementById("main-heading").textContent = "Receive Transfer on iOS";
+        document.getElementById("main-subtitle").textContent = "Automatic wormcroc terminal launch is not available on iOS.";
+        document.getElementById("desktop-actions").classList.add("hidden");
+        document.getElementById("ios-view").classList.remove("hidden");
+        if (crocWebUrl) {
+          var iosCrocBtn = document.getElementById("ios-croc-web-btn");
+          iosCrocBtn.href = crocWebUrl;
+          iosCrocBtn.classList.remove("hidden");
+        } else {
+          document.getElementById("ios-actions").classList.add("hidden");
+          document.getElementById("ios-alt-text").textContent =
+            "Magic-Wormhole transfers require a terminal client. Receive this transfer on a Mac, Linux, Windows, or Android (Termux) device using the command below.";
+        }
+      } else {
+        var openBtn = document.getElementById("open-app-btn");
+        openBtn.href = deepLink;
+        if (crocWebUrl) {
+          var crocWebBtn = document.getElementById("croc-web-btn");
+          crocWebBtn.href = crocWebUrl;
+          crocWebBtn.classList.remove("hidden");
+        }
+        setTimeout(function () {
+          window.location.href = deepLink;
+        }, 120);
+      }
+    })();
+  </script>
+</body>
+</html>

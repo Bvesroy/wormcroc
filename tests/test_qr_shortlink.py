@@ -21,10 +21,14 @@ from wormcroc import qr, shortlink
 
 
 def test_qr_payload_croc_vs_wormhole():
-    assert qr.qr_payload("apple-banana-cherry", "croc") == "https://getcroc.com/?code=apple-banana-cherry"
+    # Default URI mode encodes wormcroc://receive deep links
+    assert qr.qr_payload("apple-banana-cherry", "croc") == "wormcroc://receive?engine=croc&code=apple-banana-cherry&v=1"
+    assert qr.qr_payload("42-guitar-sunset", "wormhole") == "wormcroc://receive?engine=wormhole&code=42-guitar-sunset&v=1"
     assert qr.qr_payload("apple-banana-cherry", "croc", url="https://sho.rt/abc") == "https://sho.rt/abc"
-    # Wormhole must NEVER invent a browser URL
-    wh_payload = qr.qr_payload("42-guitar-sunset", "wormhole")
+
+    # Legacy raw mode preserves getcroc.com for croc and raw code for wormhole (never invents a browser URL)
+    assert qr.qr_payload("apple-banana-cherry", "croc", mode="raw") == "https://getcroc.com/?code=apple-banana-cherry"
+    wh_payload = qr.qr_payload("42-guitar-sunset", "wormhole", mode="raw")
     assert wh_payload == "42-guitar-sunset"
     assert "http" not in wh_payload
     assert "getcroc" not in wh_payload
@@ -51,7 +55,8 @@ def test_generate_qr_svg_and_png_and_verify_payload(tmp_path):
         save_svg=True,
         save_png=True,
     )
-    assert res_croc.payload == "https://getcroc.com/?code=maple-tiger-river"
+    expected_croc_payload = "wormcroc://receive?engine=croc&code=maple-tiger-river&v=1"
+    assert res_croc.payload == expected_croc_payload
     assert res_croc.engine == "croc"
     assert res_croc.svg_path and os.path.isfile(res_croc.svg_path)
     assert res_croc.png_path and os.path.isfile(res_croc.png_path)
@@ -68,12 +73,12 @@ def test_generate_qr_svg_and_png_and_verify_payload(tmp_path):
     assert header == b"\x89PNG\r\n\x1a\n"
 
     # Verify terminal QR matches segno's matrix for the exact expected payload
-    expected_qr = segno.make("https://getcroc.com/?code=maple-tiger-river", error="m")
+    expected_qr = segno.make(expected_croc_payload, error="m")
     # Terminal output should match rendering of the exact same payload
-    assert res_croc.terminal == qr.render_terminal_qr("https://getcroc.com/?code=maple-tiger-river")
+    assert res_croc.terminal == qr.render_terminal_qr(expected_croc_payload)
     assert expected_qr.designator is not None
 
-    # Wormhole QR payload must be the raw code
+    # Wormhole QR payload uses deep-link URI in default mode and raw code in raw mode
     res_wh = qr.generate_qr(
         code="77-amber-falcon",
         engine="wormhole",
@@ -81,9 +86,19 @@ def test_generate_qr_svg_and_png_and_verify_payload(tmp_path):
         save_svg=True,
         save_png=False,
     )
-    assert res_wh.payload == "77-amber-falcon"
+    assert res_wh.payload == "wormcroc://receive?engine=wormhole&code=77-amber-falcon&v=1"
     assert res_wh.svg_path and os.path.isfile(res_wh.svg_path)
     assert res_wh.png_path is None
+
+    res_wh_raw = qr.generate_qr(
+        code="77-amber-falcon",
+        engine="wormhole",
+        export_dir=str(export_dir),
+        save_svg=False,
+        save_png=False,
+        mode="raw",
+    )
+    assert res_wh_raw.payload == "77-amber-falcon"
 
 
 # ---------------------------------------------------------------------------

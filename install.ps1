@@ -7,6 +7,7 @@
 #   $env:WORMCROC_MIRROR_URL       override/custom mirror base URL
 #   $env:WORMCROC_INSTALL_MODE     auto | binary | python
 #   $env:WORMCROC_INSTALL_ENGINES  croc | wormhole | both | none
+#   $env:WORMCROC_NO_HANDLER = '1' skip OS wormcroc:// URL handler registration
 
 $ErrorActionPreference = 'Stop'
 $Repo  = 'https://github.com/Bvesroy/wormcroc'
@@ -370,6 +371,20 @@ try {
         Say-Ok "wormcroc doctor --no-net passed"
     } else {
         Say-Warn "wormcroc doctor --no-net reported warnings (run 'wormcroc doctor' for details)"
+    }
+
+    # ---- URL handler -------------------------------------------------------
+    if ($env:WORMCROC_NO_HANDLER -ne '1') {
+        try {
+            & $targetExe register-handler *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Say-Ok "registered wormcroc:// URL handler (HKCU\Software\Classes\wormcroc)"
+            } else {
+                Say-Warn "could not register wormcroc:// URL handler (run 'wormcroc register-handler' later)"
+            }
+        } catch {
+            Say-Warn "could not register wormcroc:// URL handler (run 'wormcroc register-handler' later)"
+        }
     }
 
     Say-Ok "wormcroc is installed ($installedMode mode)"

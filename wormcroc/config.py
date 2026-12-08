@@ -16,6 +16,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "qr_export_dir": "",
     "qr_auto": True,
     "qr_format": "svg",
+    "qr_mode": "uri",
+    "landing_url": "",
     "overwrite_policy": "rename",
     "shortlink": {
         "provider": "none",
@@ -33,6 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 _ENUM_VALIDATORS: dict[str, tuple[str, ...]] = {
     "preferred_engine": ("ask", "croc", "wormhole"),
     "qr_format": ("svg", "png", "both"),
+    "qr_mode": ("uri", "https", "raw"),
     "overwrite_policy": ("rename", "ask", "overwrite", "skip"),
     "shortlink.provider": ("none", "shlink", "yourls"),
 }

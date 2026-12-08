@@ -29,9 +29,10 @@ MODULE_ORDER = [
     "utils.py",
     "config.py",
     "engines.py",
-    "qr.py",
     "shortlink.py",
     "receive.py",
+    "deeplink.py",
+    "qr.py",
     "updater.py",
     "cli.py",
 ]

@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import random
 import re
 import shlex
@@ -324,6 +325,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "qr_export_dir": "",
     "qr_auto": True,
     "qr_format": "svg",
+    "qr_mode": "uri",
+    "landing_url": "",
     "overwrite_policy": "rename",
     "shortlink": {
         "provider": "none",
@@ -341,6 +344,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 _ENUM_VALIDATORS: dict[str, tuple[str, ...]] = {
     "preferred_engine": ("ask", "croc", "wormhole"),
     "qr_format": ("svg", "png", "both"),
+    "qr_mode": ("uri", "https", "raw"),
     "overwrite_policy": ("rename", "ask", "overwrite", "skip"),
     "shortlink.provider": ("none", "shlink", "yourls"),
 }
@@ -815,207 +819,6 @@ def make_zip(paths: list[str], name_hint: str = "bundle") -> str:
     return tmp
 
 # ==========================================================================
-# qr.py
-# ==========================================================================
-
-# -*- coding: utf-8 -*-
-
-
-
-
-
-@dataclass
-class QRResult:
-    """Result of generating a local QR code."""
-
-    payload: str
-    terminal: str
-    svg_path: str | None
-    png_path: str | None
-    engine: str
-    code: str
-
-
-def _require_segno():
-    """Import and return `segno`, raising a clear error if not installed."""
-    try:
-        import segno
-    except ImportError as exc:
-        raise RuntimeError(
-            "segno is required for QR code generation. Install it with: pip install segno"
-        ) from exc
-    return segno
-
-
-def qr_payload(code: str, engine: str, url: str | None = None) -> str:
-    """Return the exact payload to encode in a QR code."""
-    if url:
-        return url
-    if engine == "croc":
-        return f"https://getcroc.com/?code={code}"
-    if engine == "wormhole":
-        return code
-    return code
-
-
-def default_qr_export_dir() -> str:
-    """Return the default directory for exported QR code files."""
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or os.path.join(
-            os.path.expanduser("~"), "AppData", "Local"
-        )
-        return os.path.join(base, "wormcroc", "qr")
-    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(
-        os.path.expanduser("~"), ".local", "share"
-    )
-    return os.path.join(xdg_data, "wormcroc", "qr")
-
-
-def _sanitize_filename_part(value: str) -> str:
-    """Sanitize a transfer code for safe use in a filename."""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
-    return cleaned or "code"
-
-
-def render_terminal_qr(payload: str) -> str:
-    """
-    Render a compact Unicode half-block QR code with a 2-module quiet zone.
-
-    Uses black modules on a white background when ANSI colors are enabled so
-    phone cameras can scan reliably on both dark and light terminal themes.
-    """
-    segno = _require_segno()
-    qr = segno.make(payload, error="m")
-    raw_matrix = [list(row) for row in qr.matrix]
-    if not raw_matrix:
-        return ""
-
-    quiet = 2
-    width = len(raw_matrix[0]) + quiet * 2
-    light_row = [0] * width
-    padded = [light_row[:] for _ in range(quiet)]
-    for row in raw_matrix:
-        padded.append(([0] * quiet) + [1 if cell else 0 for cell in row] + ([0] * quiet))
-    padded.extend(light_row[:] for _ in range(quiet))
-
-    if len(padded) % 2 == 1:
-        padded.append(light_row[:])
-
-    blocks = {
-        (1, 1): "█",
-        (1, 0): "▀",
-        (0, 1): "▄",
-        (0, 0): " ",
-    }
-
-    lines: list[str] = []
-    use_ansi = Style.on
-    for idx in range(0, len(padded), 2):
-        top_row = padded[idx]
-        bot_row = padded[idx + 1]
-        chars = "".join(blocks[(t, b)] for t, b in zip(top_row, bot_row))
-        if use_ansi:
-            lines.append(f"  \033[30;47m{chars}\033[0m")
-        else:
-            lines.append(f"  {chars}")
-    return "\n".join(lines)
-
-
-def generate_qr(
-    code: str,
-    engine: str,
-    export_dir: str | None = None,
-    save_svg: bool = True,
-    save_png: bool = False,
-    url: str | None = None,
-    svg_path: str | None = None,
-    png_path: str | None = None,
-) -> QRResult:
-    """Generate a terminal QR code and optionally export SVG/PNG files locally."""
-    segno = _require_segno()
-    payload = qr_payload(code, engine, url=url)
-    qr = segno.make(payload, error="m")
-    terminal = render_terminal_qr(payload)
-
-    target_dir = export_dir or default_qr_export_dir()
-    safe_code = _sanitize_filename_part(code)
-
-    out_svg: str | None = None
-    if save_svg or svg_path:
-        out_svg = svg_path or os.path.join(target_dir, f"wormcroc-{safe_code}.svg")
-        os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
-        qr.save(out_svg, scale=6, border=2)
-
-    out_png: str | None = None
-    if save_png or png_path:
-        out_png = png_path or os.path.join(target_dir, f"wormcroc-{safe_code}.png")
-        os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
-        qr.save(out_png, scale=8, border=2)
-
-    return QRResult(
-        payload=payload,
-        terminal=terminal,
-        svg_path=out_svg,
-        png_path=out_png,
-        engine=engine,
-        code=code,
-    )
-
-
-def cmd_qr(args, cfg: dict | None = None) -> int:
-    """CLI handler for `wormcroc qr <code>`."""
-    cfg = cfg if cfg is not None else load_config()
-    raw_code = getattr(args, "code", "") or ""
-    code = clean_code(raw_code)
-    if not code:
-        die("Please provide a transfer code for `wormcroc qr <code>`.")
-
-    engine = getattr(args, "engine", None)
-    if not engine:
-        engine = detect_engine(code)
-    if not engine:
-        pref = cfg.get("preferred_engine", "ask")
-        engine = pref if pref in ("croc", "wormhole") else "croc"
-
-    svg_arg = getattr(args, "svg", None)
-    png_arg = getattr(args, "png", None)
-    no_terminal = bool(getattr(args, "no_terminal", False))
-
-    qr_format = str(cfg.get("qr_format", "svg")).lower()
-    save_svg = bool(svg_arg) or qr_format in ("svg", "both")
-    save_png = bool(png_arg) or qr_format in ("png", "both")
-    export_dir = cfg.get("qr_export_dir") or None
-
-    try:
-        result = generate_qr(
-            code=code,
-            engine=engine,
-            export_dir=export_dir,
-            save_svg=save_svg,
-            save_png=save_png,
-            svg_path=svg_arg,
-            png_path=png_arg,
-        )
-    except RuntimeError as exc:
-        die(str(exc))
-
-    if not no_terminal:
-        say()
-        say(result.terminal)
-        say()
-
-    say(f"  Engine  : {Style.cyan(result.engine)}")
-    say(f"  Payload : {Style.bold(result.payload)}")
-    say(f"  Receive : {Style.green('wormcroc get ' + result.code)}")
-    if result.engine == "croc":
-        say(f"  Browser : {Style.dim(result.payload)}")
-    if result.svg_path:
-        say(f"  SVG     : {result.svg_path}")
-    if result.png_path:
-        say(f"  PNG     : {result.png_path}")
-    return 0
-
-# ==========================================================================
 # shortlink.py
 # ==========================================================================
 
@@ -1372,6 +1175,911 @@ def do_recv(
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 # ==========================================================================
+# deeplink.py
+# ==========================================================================
+
+ALLOWED_ENGINES = {"croc", "wormhole"}
+ALLOWED_TYPES = {"file", "text", "folder"}
+CODE_RE = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){1,12}$")
+_ALLOWED_QUERY_KEYS = {"engine", "code", "type", "v"}
+
+_MACOS_TERMINAL_PATHS = (
+    "/System/Applications/Utilities/Terminal.app",
+    "/Applications/Utilities/Terminal.app",
+    "/Applications/iTerm.app",
+)
+
+_LINUX_TERMINALS = (
+    ("x-terminal-emulator", "-e"),
+    ("gnome-terminal", "--"),
+    ("konsole", "-e"),
+    ("xfce4-terminal", "-e"),
+    ("alacritty", "-e"),
+    ("kitty", "--"),
+    ("mate-terminal", "-e"),
+    ("xterm", "-e"),
+)
+
+_LSREGISTER_PATH = (
+    "/System/Library/Frameworks/CoreServices.framework/"
+    "Frameworks/LaunchServices.framework/Support/lsregister"
+)
+
+
+@dataclass
+class ReceiveIntent:
+    """Validated receive intent parsed from a ``wormcroc://receive`` URI."""
+
+    engine: str
+    code: str
+    transfer_type: str | None = None
+    version: str = "1"
+
+
+def _platform_name() -> str:
+    """Return the normalized platform name dynamically (test-friendly)."""
+    if os.environ.get("PREFIX", "").startswith("/data/data/com.termux"):
+        return "termux"
+    if os.name == "nt" or sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+def _validate_code(code: object) -> str:
+    if not isinstance(code, str) or "\n" in code or "\r" in code or not CODE_RE.fullmatch(code):
+        raise ValueError(f"invalid transfer code: {code!r}")
+    return code
+
+
+def _validate_engine(engine: object) -> str:
+    if not isinstance(engine, str) or engine not in ALLOWED_ENGINES:
+        raise ValueError(f"invalid engine: {engine!r}")
+    return engine
+
+
+def _validate_transfer_type(transfer_type: object) -> str | None:
+    if transfer_type is None:
+        return None
+    if not isinstance(transfer_type, str) or transfer_type not in ALLOWED_TYPES:
+        raise ValueError(f"invalid transfer type: {transfer_type!r}")
+    return transfer_type
+
+
+def build_receive_uri(
+    code: str,
+    engine: str,
+    transfer_type: str | None = None,
+    landing_base: str | None = None,
+) -> str:
+    """Build a canonical ``wormcroc://receive`` URI or HTTPS fragment landing URL."""
+    engine = _validate_engine(engine)
+    code = _validate_code(code)
+    transfer_type = _validate_transfer_type(transfer_type)
+
+    params = f"engine={engine}&code={code}&v=1"
+    if transfer_type is not None:
+        params += f"&type={transfer_type}"
+
+    if landing_base:
+        base = landing_base.rstrip("/")
+        return f"{base}/#{params}"
+    return f"wormcroc://receive?{params}"
+
+
+def parse_receive_uri(uri: str) -> ReceiveIntent:
+    """Strictly parse and validate a ``wormcroc://receive`` URI into a ReceiveIntent."""
+    if not isinstance(uri, str) or not uri or any(ch.isspace() for ch in uri):
+        raise ValueError("URI must be a non-empty string without whitespace")
+
+    parsed = urllib.parse.urlsplit(uri)
+    if parsed.scheme != "wormcroc":
+        raise ValueError(f"unsupported URI scheme: {parsed.scheme!r}")
+
+    if parsed.username or parsed.password or "@" in parsed.netloc or parsed.fragment:
+        raise ValueError("unexpected authority or fragment in wormcroc URI")
+
+    if parsed.netloc == "receive":
+        if parsed.path not in ("", "/"):
+            raise ValueError(f"unexpected path in wormcroc URI: {parsed.path!r}")
+    elif parsed.netloc == "":
+        if parsed.path.strip("/") != "receive":
+            raise ValueError(f"unsupported wormcroc action: {parsed.path!r}")
+    else:
+        raise ValueError(f"unsupported wormcroc action: {parsed.netloc!r}")
+
+    if not parsed.query:
+        raise ValueError("missing query parameters in wormcroc URI")
+
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+    params: dict[str, str] = {}
+    for key, value in pairs:
+        if key not in _ALLOWED_QUERY_KEYS:
+            raise ValueError(f"unknown query parameter: {key!r}")
+        if key in params:
+            raise ValueError(f"duplicate query parameter: {key!r}")
+        params[key] = value
+
+    engine = _validate_engine(params.get("engine"))
+    code = _validate_code(params.get("code"))
+    transfer_type = _validate_transfer_type(params.get("type")) if "type" in params else None
+
+    version = params.get("v", "1")
+    if version != "1":
+        raise ValueError(f"unsupported URI version: {version!r}")
+
+    return ReceiveIntent(
+        engine=engine,
+        code=code,
+        transfer_type=transfer_type,
+        version=version,
+    )
+
+
+def detect_terminal() -> list[str] | None:
+    """Detect an available terminal launcher command prefix for the current OS."""
+    plat = _platform_name()
+    if plat == "termux":
+        return ["am"] if shutil.which("am") else None
+
+    if plat == "windows":
+        if shutil.which("wt.exe"):
+            return ["wt.exe"]
+        if shutil.which("powershell.exe"):
+            return ["powershell.exe"]
+        return None
+
+    if plat == "macos":
+        candidates = [
+            *_MACOS_TERMINAL_PATHS,
+            os.path.expanduser("~/Applications/iTerm.app"),
+        ]
+        for app_path in candidates:
+            if os.path.isdir(app_path):
+                return ["open", "-a", app_path]
+        return None
+
+    for binary, flag in _LINUX_TERMINALS:
+        if shutil.which(binary):
+            return [binary, flag]
+    return None
+
+
+def _resolve_wormcroc_cmd(wormcroc_bin: str | None = None) -> list[str]:
+    """Resolve the argv prefix used to invoke wormcroc."""
+    if wormcroc_bin:
+        return [wormcroc_bin]
+    which_bin = shutil.which("wormcroc")
+    if which_bin:
+        return [which_bin]
+    return [sys.executable, "-m", "wormcroc"]
+
+
+def launch_in_terminal(
+    uri: str,
+    wormcroc_bin: str | None = None,
+    hold: bool = True,
+) -> int:
+    """Validate *uri* and launch ``wormcroc handle-uri`` in a new terminal window."""
+    parse_receive_uri(uri)
+    bin_cmd = _resolve_wormcroc_cmd(wormcroc_bin)
+    target_cmd = [*bin_cmd, "handle-uri", uri]
+    if hold:
+        target_cmd.append("--hold")
+
+    plat = _platform_name()
+    term = detect_terminal()
+
+    if plat == "macos":
+        cmd_str = shlex.join(target_cmd)
+        app_name = "iTerm" if term and "iTerm.app" in term[-1] else "Terminal"
+        if app_name == "iTerm":
+            script_lines = [
+                "on run argv",
+                'tell application "iTerm"',
+                "activate",
+                "create window with default profile command (item 1 of argv)",
+                "end tell",
+                "end run",
+            ]
+        else:
+            script_lines = [
+                "on run argv",
+                'tell application "Terminal"',
+                "activate",
+                "do script (item 1 of argv)",
+                "end tell",
+                "end run",
+            ]
+        osa_cmd = ["osascript"]
+        for line in script_lines:
+            osa_cmd.extend(["-e", line])
+        osa_cmd.append(cmd_str)
+        try:
+            res = subprocess.run(osa_cmd, check=False)
+            return res.returncode
+        except OSError as exc:
+            print(Style.red("error: ") + f"failed to launch terminal: {exc}", file=sys.stderr)
+            return 1
+
+    if not term:
+        print(Style.red("error: ") + "no supported terminal emulator found", file=sys.stderr)
+        return 1
+
+    if plat == "termux":
+        bin_path = target_cmd[0]
+        args_str = ",".join(target_cmd[1:])
+        try:
+            res = subprocess.run(
+                [
+                    term[0],
+                    "startservice",
+                    "--user",
+                    "0",
+                    "-n",
+                    "com.termux/com.termux.app.RunCommandService",
+                    "-a",
+                    "com.termux.RUN_COMMAND",
+                    "--es",
+                    "com.termux.RUN_COMMAND_PATH",
+                    bin_path,
+                    "--esa",
+                    "com.termux.RUN_COMMAND_ARGUMENTS",
+                    args_str,
+                    "--ez",
+                    "com.termux.RUN_COMMAND_BACKGROUND",
+                    "false",
+                ],
+                check=False,
+            )
+            return res.returncode
+        except OSError as exc:
+            print(Style.red("error: ") + f"failed to launch Termux command: {exc}", file=sys.stderr)
+            return 1
+
+    if plat == "windows":
+        try:
+            if term[0].lower().endswith("wt.exe"):
+                subprocess.Popen([term[0], *target_cmd])
+            else:
+                ps_cmd = "& " + " ".join(f"'{arg}'" for arg in target_cmd)
+                subprocess.Popen([term[0], "-NoExit", "-Command", ps_cmd])
+            return 0
+        except OSError as exc:
+            print(Style.red("error: ") + f"failed to launch terminal: {exc}", file=sys.stderr)
+            return 1
+
+    # Linux
+    try:
+        subprocess.Popen([*term, *target_cmd], start_new_session=True)
+        return 0
+    except OSError as exc:
+        print(Style.red("error: ") + f"failed to launch terminal: {exc}", file=sys.stderr)
+        return 1
+
+
+def _escape_applescript_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _register_macos(wormcroc_bin: str | None = None) -> dict:
+    apps_dir = os.path.expanduser("~/Applications")
+    os.makedirs(apps_dir, exist_ok=True)
+    app_path = os.path.join(apps_dir, "Wormcroc Handler.app")
+
+    bin_cmd = _resolve_wormcroc_cmd(wormcroc_bin)
+    cmd_prefix = _escape_applescript_str(shlex.join(bin_cmd))
+
+    applescript = (
+        "on open location this_URL\n"
+        '    if this_URL starts with "wormcroc://receive?" then\n'
+        '        tell application "Terminal"\n'
+        "            activate\n"
+        f'            do script "{cmd_prefix} handle-uri " & quoted form of this_URL & " --hold"\n'
+        "        end tell\n"
+        "    end if\n"
+        "end open location\n"
+    )
+
+    if os.path.exists(app_path):
+        shutil.rmtree(app_path, ignore_errors=True)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".applescript", delete=False, encoding="utf-8") as tmp:
+        tmp.write(applescript)
+        scpt_path = tmp.name
+
+    try:
+        subprocess.run(
+            ["osacompile", "-o", app_path, scpt_path],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        try:
+            os.unlink(scpt_path)
+        except OSError:
+            pass
+
+    plist_path = os.path.join(app_path, "Contents", "Info.plist")
+    with open(plist_path, "rb") as f:
+        plist = plistlib.load(f)
+
+    plist["CFBundleIdentifier"] = "com.wormcroc.handler"
+    plist["CFBundleName"] = "Wormcroc Handler"
+    plist["CFBundleURLTypes"] = [
+        {
+            "CFBundleURLName": "Wormcroc Receive URI",
+            "CFBundleURLSchemes": ["wormcroc"],
+        }
+    ]
+    with open(plist_path, "wb") as f:
+        plistlib.dump(plist, f)
+
+    lsregister = _LSREGISTER_PATH if os.path.exists(_LSREGISTER_PATH) else shutil.which("lsregister")
+    if lsregister:
+        subprocess.run([lsregister, "-f", app_path], check=False, capture_output=True, text=True)
+
+    return {
+        "platform": "macos",
+        "registered": True,
+        "target": app_path,
+        "scheme": "wormcroc",
+        "terminal": detect_terminal(),
+    }
+
+
+def _register_linux(wormcroc_bin: str | None = None) -> dict:
+    apps_dir = os.path.expanduser("~/.local/share/applications")
+    os.makedirs(apps_dir, exist_ok=True)
+    desktop_path = os.path.join(apps_dir, "wormcroc-handler.desktop")
+
+    bin_cmd = _resolve_wormcroc_cmd(wormcroc_bin)
+    exec_line = f"{shlex.join(bin_cmd)} launch-uri %u"
+
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Wormcroc Handler\n"
+        "Comment=Receive files via wormcroc:// deep link\n"
+        f"Exec={exec_line}\n"
+        "Terminal=false\n"
+        "NoDisplay=true\n"
+        "MimeType=x-scheme-handler/wormcroc;\n"
+        "Categories=Network;FileTransfer;\n"
+    )
+    with open(desktop_path, "w", encoding="utf-8") as f:
+        f.write(desktop_content)
+
+    if shutil.which("xdg-mime"):
+        subprocess.run(
+            ["xdg-mime", "default", "wormcroc-handler.desktop", "x-scheme-handler/wormcroc"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    if shutil.which("update-desktop-database"):
+        subprocess.run(
+            ["update-desktop-database", apps_dir],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    return {
+        "platform": "linux",
+        "registered": True,
+        "target": desktop_path,
+        "scheme": "wormcroc",
+        "terminal": detect_terminal(),
+    }
+
+
+def _register_windows(wormcroc_bin: str | None = None) -> dict:
+    import winreg
+
+    bin_cmd = _resolve_wormcroc_cmd(wormcroc_bin)
+    quoted_bin = " ".join(f'"{part}"' for part in bin_cmd)
+    term = detect_terminal()
+    if term and term[0].lower().endswith("wt.exe"):
+        cmd_value = f'"{term[0]}" {quoted_bin} handle-uri "%1" --hold'
+    elif term and term[0].lower().endswith("powershell.exe"):
+        cmd_value = f'"{term[0]}" -NoExit -Command "& {quoted_bin} handle-uri \'%1\' --hold"'
+    else:
+        cmd_value = f'{quoted_bin} handle-uri "%1" --hold'
+
+    base_key = r"Software\Classes\wormcroc"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key) as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:Wormcroc Protocol")
+        winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key + r"\shell\open\command") as cmd_key:
+        winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, cmd_value)
+
+    return {
+        "platform": "windows",
+        "registered": True,
+        "target": r"HKCU\Software\Classes\wormcroc",
+        "scheme": "wormcroc",
+        "terminal": term,
+    }
+
+
+def _termux_has_external_apps(props_path: str) -> bool:
+    if not os.path.isfile(props_path):
+        return False
+    try:
+        with open(props_path, "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if re.match(r"^allow-external-apps\s*=\s*true$", stripped, re.IGNORECASE):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _register_termux(consent_termux: bool = False) -> dict:
+    termux_dir = os.path.expanduser("~/.termux")
+    props_path = os.path.join(termux_dir, "termux.properties")
+    term = detect_terminal()
+
+    if not consent_termux:
+        return {
+            "platform": "termux",
+            "registered": False,
+            "needs_consent": True,
+            "target": props_path,
+            "scheme": "wormcroc",
+            "terminal": term,
+            "intent_action": "com.termux.RUN_COMMAND",
+            "instructions": (
+                "Pass --termux-consent (or set allow-external-apps = true in "
+                "~/.termux/termux.properties) to enable Termux RUN_COMMAND intents."
+            ),
+        }
+
+    os.makedirs(termux_dir, exist_ok=True)
+    lines: list[str] = []
+    if os.path.isfile(props_path):
+        with open(props_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        if re.match(r"^\s*allow-external-apps\s*=", line):
+            if not updated:
+                new_lines.append("allow-external-apps = true")
+                updated = True
+        else:
+            new_lines.append(line)
+
+    if not updated:
+        new_lines.append("allow-external-apps = true")
+
+    with open(props_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+
+    if shutil.which("termux-reload-settings"):
+        subprocess.run(["termux-reload-settings"], check=False, capture_output=True, text=True)
+
+    return {
+        "platform": "termux",
+        "registered": True,
+        "needs_consent": False,
+        "target": props_path,
+        "scheme": "wormcroc",
+        "terminal": term,
+        "intent_action": "com.termux.RUN_COMMAND",
+        "instructions": (
+            "Termux RUN_COMMAND enabled (com.termux.RUN_COMMAND). "
+            "External intents can now invoke `wormcroc handle-uri <uri>`."
+        ),
+    }
+
+
+def register_url_handler(
+    wormcroc_bin: str | None = None,
+    consent_termux: bool = False,
+) -> dict:
+    """Register the ``wormcroc://`` URL protocol handler for the current OS."""
+    plat = _platform_name()
+    if plat == "macos":
+        return _register_macos(wormcroc_bin=wormcroc_bin)
+    if plat == "linux":
+        return _register_linux(wormcroc_bin=wormcroc_bin)
+    if plat == "windows":
+        return _register_windows(wormcroc_bin=wormcroc_bin)
+    if plat == "termux":
+        return _register_termux(consent_termux=consent_termux)
+    return {
+        "platform": plat,
+        "registered": False,
+        "target": None,
+        "terminal": detect_terminal(),
+    }
+
+
+def handler_status() -> dict:
+    """Check whether the ``wormcroc://`` URL handler is registered on the current OS."""
+    plat = _platform_name()
+    term = detect_terminal()
+
+    if plat == "macos":
+        target = os.path.expanduser("~/Applications/Wormcroc Handler.app")
+        registered = False
+        plist_path = os.path.join(target, "Contents", "Info.plist")
+        if os.path.isdir(target) and os.path.isfile(plist_path):
+            try:
+                with open(plist_path, "rb") as f:
+                    plist = plistlib.load(f)
+                url_types = plist.get("CFBundleURLTypes") or []
+                registered = any(
+                    "wormcroc" in (entry.get("CFBundleURLSchemes") or [])
+                    for entry in url_types
+                    if isinstance(entry, dict)
+                )
+            except Exception:
+                registered = False
+        return {
+            "platform": plat,
+            "registered": registered,
+            "target": target,
+            "terminal": term,
+        }
+
+    if plat == "linux":
+        target = os.path.expanduser("~/.local/share/applications/wormcroc-handler.desktop")
+        registered = os.path.isfile(target)
+        return {
+            "platform": plat,
+            "registered": registered,
+            "target": target,
+            "terminal": term,
+        }
+
+    if plat == "windows":
+        target = r"HKCU\Software\Classes\wormcroc"
+        registered = False
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, r"Software\Classes\wormcroc\shell\open\command"
+            ):
+                registered = True
+        except OSError:
+            registered = False
+        return {
+            "platform": plat,
+            "registered": registered,
+            "target": target,
+            "terminal": term,
+        }
+
+    if plat == "termux":
+        target = os.path.expanduser("~/.termux/termux.properties")
+        return {
+            "platform": plat,
+            "registered": _termux_has_external_apps(target),
+            "target": target,
+            "terminal": term,
+        }
+
+    return {
+        "platform": plat,
+        "registered": False,
+        "target": None,
+        "terminal": term,
+    }
+
+
+def _maybe_hold(hold: bool) -> None:
+    if hold and sys.stdin.isatty():
+        try:
+            input("\n  Press Enter to close...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
+def handle_receive_uri(
+    uri: str,
+    cfg: dict | None = None,
+    hold: bool = False,
+) -> int:
+    """Validate a ``wormcroc://receive`` URI and execute the receive transfer."""
+    try:
+        intent = parse_receive_uri(uri)
+    except ValueError as exc:
+        print(Style.red("error: ") + f"invalid wormcroc URI: {exc}", file=sys.stderr, flush=True)
+        _maybe_hold(hold)
+        return 1
+
+    from .config import default_downloads_dir, load_config
+    from .receive import choose_destination, do_recv
+
+    resolved_cfg = cfg if cfg is not None else load_config()
+    dest_hint = (
+        resolved_cfg.get("default_receive_dir")
+        or default_downloads_dir()
+    )
+    try:
+        dest_display = choose_destination(None, resolved_cfg, interactive=False)
+    except Exception:
+        dest_display = dest_hint
+
+    say("")
+    say(f"  {Style.bold('wormcroc')} " + Style.dim("deep-link receive"))
+    say(f"  engine:      {Style.cyan(intent.engine)}")
+    say(f"  code:        {Style.green(intent.code)}")
+    say(f"  destination: {Style.dim(dest_display)}")
+    if intent.transfer_type:
+        say(f"  type:        {Style.dim(intent.transfer_type)}")
+
+    try:
+        rc = do_recv(
+            intent.code,
+            engine=intent.engine,
+            dest=None,
+            yes=True,
+            cfg=resolved_cfg,
+            interactive=False,
+        )
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else 1
+    except FileNotFoundError as exc:
+        print(Style.red("error: ") + f"required engine not found: {exc}", file=sys.stderr, flush=True)
+        rc = 1
+    except Exception as exc:
+        print(Style.red("error: ") + f"receive failed: {exc}", file=sys.stderr, flush=True)
+        rc = 1
+
+    _maybe_hold(hold)
+    return rc
+
+# ==========================================================================
+# qr.py
+# ==========================================================================
+
+# -*- coding: utf-8 -*-
+
+
+
+
+
+@dataclass
+class QRResult:
+    """Result of generating a local QR code."""
+
+    payload: str
+    terminal: str
+    svg_path: str | None
+    png_path: str | None
+    engine: str
+    code: str
+
+
+def _require_segno():
+    """Import and return `segno`, raising a clear error if not installed."""
+    try:
+        import segno
+    except ImportError as exc:
+        raise RuntimeError(
+            "segno is required for QR code generation. Install it with: pip install segno"
+        ) from exc
+    return segno
+
+
+def qr_payload(
+    code: str,
+    engine: str,
+    url: str | None = None,
+    mode: str = "uri",
+    landing_url: str | None = None,
+    transfer_type: str | None = None,
+) -> str:
+    """Return the exact payload to encode in a QR code."""
+    if url:
+        return url
+    if mode == "https" and landing_url:
+        return build_receive_uri(
+            code,
+            engine,
+            transfer_type=transfer_type,
+            landing_base=landing_url,
+        )
+    if mode in ("uri", "https"):
+        return build_receive_uri(code, engine, transfer_type=transfer_type)
+    if mode == "raw":
+        if engine == "croc":
+            return f"https://getcroc.com/?code={code}"
+        if engine == "wormhole":
+            return code
+        return code
+    raise ValueError(f"unsupported QR mode: {mode!r}")
+
+
+def default_qr_export_dir() -> str:
+    """Return the default directory for exported QR code files."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Local"
+        )
+        return os.path.join(base, "wormcroc", "qr")
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share"
+    )
+    return os.path.join(xdg_data, "wormcroc", "qr")
+
+
+def _sanitize_filename_part(value: str) -> str:
+    """Sanitize a transfer code for safe use in a filename."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
+    return cleaned or "code"
+
+
+def render_terminal_qr(payload: str) -> str:
+    """
+    Render a compact Unicode half-block QR code with a 2-module quiet zone.
+
+    Uses black modules on a white background when ANSI colors are enabled so
+    phone cameras can scan reliably on both dark and light terminal themes.
+    """
+    segno = _require_segno()
+    qr = segno.make(payload, error="m")
+    raw_matrix = [list(row) for row in qr.matrix]
+    if not raw_matrix:
+        return ""
+
+    quiet = 2
+    width = len(raw_matrix[0]) + quiet * 2
+    light_row = [0] * width
+    padded = [light_row[:] for _ in range(quiet)]
+    for row in raw_matrix:
+        padded.append(([0] * quiet) + [1 if cell else 0 for cell in row] + ([0] * quiet))
+    padded.extend(light_row[:] for _ in range(quiet))
+
+    if len(padded) % 2 == 1:
+        padded.append(light_row[:])
+
+    blocks = {
+        (1, 1): "█",
+        (1, 0): "▀",
+        (0, 1): "▄",
+        (0, 0): " ",
+    }
+
+    lines: list[str] = []
+    use_ansi = Style.on
+    for idx in range(0, len(padded), 2):
+        top_row = padded[idx]
+        bot_row = padded[idx + 1]
+        chars = "".join(blocks[(t, b)] for t, b in zip(top_row, bot_row))
+        if use_ansi:
+            lines.append(f"  \033[30;47m{chars}\033[0m")
+        else:
+            lines.append(f"  {chars}")
+    return "\n".join(lines)
+
+
+def generate_qr(
+    code: str,
+    engine: str,
+    export_dir: str | None = None,
+    save_svg: bool = True,
+    save_png: bool = False,
+    url: str | None = None,
+    svg_path: str | None = None,
+    png_path: str | None = None,
+    mode: str = "uri",
+    landing_url: str | None = None,
+    transfer_type: str | None = None,
+) -> QRResult:
+    """Generate a terminal QR code and optionally export SVG/PNG files locally."""
+    segno = _require_segno()
+    payload = qr_payload(
+        code,
+        engine,
+        url=url,
+        mode=mode,
+        landing_url=landing_url,
+        transfer_type=transfer_type,
+    )
+    qr = segno.make(payload, error="m")
+    terminal = render_terminal_qr(payload)
+
+    target_dir = export_dir or default_qr_export_dir()
+    safe_code = _sanitize_filename_part(code)
+
+    out_svg: str | None = None
+    if save_svg or svg_path:
+        out_svg = svg_path or os.path.join(target_dir, f"wormcroc-{safe_code}.svg")
+        os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
+        qr.save(out_svg, scale=6, border=2)
+
+    out_png: str | None = None
+    if save_png or png_path:
+        out_png = png_path or os.path.join(target_dir, f"wormcroc-{safe_code}.png")
+        os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+        qr.save(out_png, scale=8, border=2)
+
+    return QRResult(
+        payload=payload,
+        terminal=terminal,
+        svg_path=out_svg,
+        png_path=out_png,
+        engine=engine,
+        code=code,
+    )
+
+
+def cmd_qr(args, cfg: dict | None = None) -> int:
+    """CLI handler for `wormcroc qr <code>`."""
+    cfg = cfg if cfg is not None else load_config()
+    raw_code = getattr(args, "code", "") or ""
+    code = clean_code(raw_code)
+    if not code:
+        die("Please provide a transfer code for `wormcroc qr <code>`.")
+
+    engine = getattr(args, "engine", None)
+    if not engine:
+        engine = detect_engine(code)
+    if not engine:
+        pref = cfg.get("preferred_engine", "ask")
+        engine = pref if pref in ("croc", "wormhole") else "croc"
+
+    svg_arg = getattr(args, "svg", None)
+    png_arg = getattr(args, "png", None)
+    no_terminal = bool(getattr(args, "no_terminal", False))
+
+    qr_format = str(cfg.get("qr_format", "svg")).lower()
+    save_svg = bool(svg_arg) or qr_format in ("svg", "both")
+    save_png = bool(png_arg) or qr_format in ("png", "both")
+    export_dir = cfg.get("qr_export_dir") or None
+    mode = getattr(args, "mode", None) or cfg.get("qr_mode", "uri")
+    landing_url = (
+        getattr(args, "landing_url", None)
+        or cfg.get("landing_url")
+        or os.environ.get("WORMCROC_LANDING_URL")
+        or None
+    )
+
+    try:
+        result = generate_qr(
+            code=code,
+            engine=engine,
+            export_dir=export_dir,
+            save_svg=save_svg,
+            save_png=save_png,
+            svg_path=svg_arg,
+            png_path=png_arg,
+            mode=mode,
+            landing_url=landing_url,
+        )
+    except (RuntimeError, ValueError) as exc:
+        die(str(exc))
+
+    if not no_terminal:
+        say()
+        say(result.terminal)
+        say()
+
+    say(f"  Engine  : {Style.cyan(result.engine)}")
+    say(f"  Payload : {Style.bold(result.payload)}")
+    say(f"  Receive : {Style.green('wormcroc get ' + result.code)}")
+    if result.engine == "croc":
+        say(f"  Browser : {Style.dim(f'https://getcroc.com/?code={result.code}')}")
+    if result.svg_path:
+        say(f"  SVG     : {result.svg_path}")
+    if result.png_path:
+        say(f"  PNG     : {result.png_path}")
+    return 0
+
+# ==========================================================================
 # updater.py
 # ==========================================================================
 
@@ -1553,6 +2261,7 @@ COMMANDS = {
     "send", "upload", "put",
     "get", "recv", "receive", "download", "fetch",
     "qr", "config",
+    "handle-uri", "launch-uri", "register-handler", "handler-status",
     "doctor", "update", "menu", "help",
 }
 
@@ -1646,6 +2355,21 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> i
     sl_info = sl_prov if sl_prov == "none" else f"{sl_prov} ({sl_ep or 'no endpoint'})"
     say(f"  {Style.dim('--') if sl_prov == 'none' else Style.green('OK')}   shortlink  {sl_info}")
 
+    try:
+        h_status = handler_status()
+        h_reg = bool(h_status.get("registered"))
+        h_plat = h_status.get("platform", os_label())
+        h_term = h_status.get("terminal") or "no terminal detected"
+        if isinstance(h_term, list):
+            h_term = " ".join(h_term)
+        h_target = h_status.get("target") or "not registered"
+        if h_reg:
+            say(f"  {Style.green('OK')}   {'url-handler':<10} registered ({h_plat}: {h_target}; terminal: {h_term})")
+        else:
+            say(f"  {Style.yellow('MISS')} {'url-handler':<10} not registered (run: wormcroc register-handler)")
+    except Exception as exc:
+        say(f"  {Style.dim('--')}   {'url-handler':<10} unavailable ({exc})")
+
     if not getattr(args, "no_net", False):
         say("")
         if have("croc"):
@@ -1670,6 +2394,7 @@ def _announce_send(
     engine: str,
     qr_res: Any = None,
     sl_res: Any = None,
+    payload: str | None = None,
 ) -> None:
     """Display transfer code, short link, receiving instructions, and QR code."""
     say(big_code(code))
@@ -1680,7 +2405,25 @@ def _announce_send(
         what = "short link" if (sl_res and sl_res.shortened) else "code"
         say(Style.dim(f"  {what} copied to your clipboard ({copied})"))
 
-    say("  " + Style.bold("On the other machine, run:"))
+    if qr_res:
+        say("")
+        say(qr_res.terminal)
+        say("")
+        say("  " + Style.bold("Scan with the receiving device's camera."))
+        say(f"  QR URI  : {Style.dim(qr_res.payload)}")
+        if qr_res.svg_path:
+            say("  " + Style.dim(f"QR SVG saved: {qr_res.svg_path}"))
+        if qr_res.png_path:
+            say("  " + Style.dim(f"QR PNG saved: {qr_res.png_path}"))
+        say("")
+
+    say(f"  Engine  : {Style.cyan(engine)}")
+    if payload:
+        say(f"  Item    : {payload}")
+    say(f"  Status  : {Style.yellow('Waiting for receiver...')}")
+    say("")
+
+    say("  " + Style.bold("Fallback command:"))
     say("    " + Style.cyan(f"wormcroc get {code}"))
     if engine == "croc":
         say("    " + Style.dim(f"croc {code}"))
@@ -1696,14 +2439,6 @@ def _announce_send(
 
     if not have("wormhole") or not have("croc"):
         say("  " + Style.dim("(the receiver only needs one of the two engines)"))
-
-    if qr_res:
-        say("")
-        say(qr_res.terminal)
-        if qr_res.svg_path:
-            say("  " + Style.dim(f"QR SVG saved: {qr_res.svg_path}"))
-        if qr_res.png_path:
-            say("  " + Style.dim(f"QR PNG saved: {qr_res.png_path}"))
 
     say("")
     say(rule())
@@ -1763,6 +2498,17 @@ def do_send(
         save_svg = qr_fmt in ("svg", "both")
         save_png = qr_fmt in ("png", "both") or qr_png
         qr_url = sl_res.url if (sl_res and sl_res.shortened) else None
+        qr_mode = cfg.get("qr_mode", "uri")
+        landing_url = (
+            cfg.get("landing_url")
+            or os.environ.get("WORMCROC_LANDING_URL")
+            or None
+        )
+        transfer_type = (
+            "text"
+            if text is not None
+            else ("folder" if len(paths) == 1 and os.path.isdir(paths[0]) else "file")
+        )
         try:
             qr_res = generate_qr(
                 code,
@@ -1771,13 +2517,16 @@ def do_send(
                 save_svg=save_svg,
                 save_png=save_png,
                 url=qr_url,
+                mode=qr_mode,
+                landing_url=landing_url,
+                transfer_type=transfer_type,
             )
         except Exception as exc:
             say("  " + Style.yellow(f"QR generation skipped: {exc}"))
 
     say("")
     say(f"  {Style.bold('wormcroc')} " + Style.dim(f"· {engine}") + "  →  " + payload)
-    _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res)
+    _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res, payload=payload)
 
     env = dict(os.environ)
     if engine == "croc":
@@ -2054,9 +2803,27 @@ def build_parser() -> argparse.ArgumentParser:
     qp = sub.add_parser("qr", help="generate a QR code for an existing transfer code")
     qp.add_argument("code", help="transfer code or getcroc.com link")
     qp.add_argument("--engine", choices=("croc", "wormhole"), help="override engine detection")
+    qp.add_argument("--mode", choices=("uri", "https", "raw"), default=None, help="QR payload mode (default: uri)")
     qp.add_argument("--svg", metavar="PATH", help="save SVG QR code to this path")
     qp.add_argument("--png", metavar="PATH", help="save PNG QR code to this path")
     qp.add_argument("--no-terminal", action="store_true", help="do not print QR code in terminal")
+
+    hp = sub.add_parser("handle-uri", help="validate and receive from a wormcroc:// URI")
+    hp.add_argument("uri", help="wormcroc://receive?engine=...&code=... URI")
+    hp.add_argument("--hold", action="store_true", help="wait for Enter before exiting")
+
+    lp = sub.add_parser("launch-uri", help="open a wormcroc:// URI in a terminal window")
+    lp.add_argument("uri", help="wormcroc://receive?engine=...&code=... URI")
+    lp.add_argument("--no-hold", action="store_true", help="do not hold the terminal open after transfer")
+
+    rp = sub.add_parser("register-handler", help="register the OS wormcroc:// URL handler")
+    rp.add_argument(
+        "--termux-consent",
+        action="store_true",
+        help="allow Termux external apps in ~/.termux/termux.properties",
+    )
+
+    sub.add_parser("handler-status", help="show OS wormcroc:// URL handler registration status")
 
     cp = sub.add_parser("config", help="view or update persistent wormcroc settings")
     csub = cp.add_subparsers(dest="config_action")
@@ -2083,8 +2850,10 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for the wormcroc CLI."""
     argv = list(sys.argv[1:] if argv is None else argv)
 
-    # `wormcroc <path>` / `wormcroc <code>` shorthand
-    if argv and not argv[0].startswith("-") and argv[0].lower() not in COMMANDS:
+    # `wormcroc wormcroc://...` / `wormcroc <path>` / `wormcroc <code>` shorthand
+    if argv and argv[0].startswith("wormcroc://"):
+        argv = ["handle-uri", argv[0]]
+    elif argv and not argv[0].startswith("-") and argv[0].lower() not in COMMANDS:
         head = argv[0]
         if os.path.exists(os.path.expanduser(head)):
             argv = ["send"] + argv
@@ -2125,6 +2894,42 @@ def main(argv: list[str] | None = None) -> int:
         )
     if cmd == "qr":
         return cmd_qr(args, cfg=cfg)
+    if cmd == "handle-uri":
+        try:
+            return handle_receive_uri(args.uri, cfg=cfg, hold=args.hold)
+        except ValueError as exc:
+            die(str(exc))
+    if cmd == "launch-uri":
+        try:
+            return launch_in_terminal(args.uri, hold=not args.no_hold)
+        except (ValueError, RuntimeError) as exc:
+            die(str(exc))
+    if cmd == "register-handler":
+        res = register_url_handler(consent_termux=args.termux_consent)
+        if res.get("registered"):
+            target = res.get("target") or res.get("platform", "")
+            say(f"  {Style.green('OK')}  URL handler registered ({target})")
+            if res.get("terminal"):
+                say(f"      terminal: {res['terminal']}")
+            return 0
+        if res.get("needs_consent"):
+            say(f"  {Style.yellow('!!')}  Termux external app consent required.")
+            if res.get("message"):
+                say(f"      {res['message']}")
+            say("      Re-run with: wormcroc register-handler --termux-consent")
+            return 1
+        say(f"  {Style.yellow('!!')}  URL handler not registered: {res.get('error') or res.get('message') or res}")
+        return 1
+    if cmd == "handler-status":
+        st = handler_status()
+        reg = bool(st.get("registered"))
+        say(f"  platform : {st.get('platform', os_label())}")
+        say(f"  status   : {Style.green('registered') if reg else Style.yellow('not registered')}")
+        if st.get("target"):
+            say(f"  target   : {st['target']}")
+        if st.get("terminal"):
+            say(f"  terminal : {st['terminal']}")
+        return 0 if reg else 1
     if cmd == "config":
         return cmd_config(args)
     if cmd == "doctor":

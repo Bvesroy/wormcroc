@@ -89,8 +89,8 @@ def _run_loopback_transfer(send_cmd: list[str], recv_cmd: list[str], env: dict[s
         text=True,
     )
     try:
-        # Give sender a moment to register on the relay/mailbox
-        time.sleep(2.0)
+        # Give sender enough time to register on the relay/mailbox
+        time.sleep(3.5)
         receiver = subprocess.run(
             recv_cmd,
             env=env,

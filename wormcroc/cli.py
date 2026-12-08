@@ -13,6 +13,12 @@ import urllib.request
 from typing import Any
 
 from . import __version__
+from .deeplink import (
+    handle_receive_uri,
+    handler_status,
+    launch_in_terminal,
+    register_url_handler,
+)
 from .config import (
     config_path,
     default_downloads_dir,
@@ -60,6 +66,7 @@ COMMANDS = {
     "send", "upload", "put",
     "get", "recv", "receive", "download", "fetch",
     "qr", "config",
+    "handle-uri", "launch-uri", "register-handler", "handler-status",
     "doctor", "update", "menu", "help",
 }
 
@@ -153,6 +160,21 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> i
     sl_info = sl_prov if sl_prov == "none" else f"{sl_prov} ({sl_ep or 'no endpoint'})"
     say(f"  {Style.dim('--') if sl_prov == 'none' else Style.green('OK')}   shortlink  {sl_info}")
 
+    try:
+        h_status = handler_status()
+        h_reg = bool(h_status.get("registered"))
+        h_plat = h_status.get("platform", os_label())
+        h_term = h_status.get("terminal") or "no terminal detected"
+        if isinstance(h_term, list):
+            h_term = " ".join(h_term)
+        h_target = h_status.get("target") or "not registered"
+        if h_reg:
+            say(f"  {Style.green('OK')}   {'url-handler':<10} registered ({h_plat}: {h_target}; terminal: {h_term})")
+        else:
+            say(f"  {Style.yellow('MISS')} {'url-handler':<10} not registered (run: wormcroc register-handler)")
+    except Exception as exc:
+        say(f"  {Style.dim('--')}   {'url-handler':<10} unavailable ({exc})")
+
     if not getattr(args, "no_net", False):
         say("")
         if have("croc"):
@@ -177,6 +199,7 @@ def _announce_send(
     engine: str,
     qr_res: Any = None,
     sl_res: Any = None,
+    payload: str | None = None,
 ) -> None:
     """Display transfer code, short link, receiving instructions, and QR code."""
     say(big_code(code))
@@ -187,7 +210,25 @@ def _announce_send(
         what = "short link" if (sl_res and sl_res.shortened) else "code"
         say(Style.dim(f"  {what} copied to your clipboard ({copied})"))
 
-    say("  " + Style.bold("On the other machine, run:"))
+    if qr_res:
+        say("")
+        say(qr_res.terminal)
+        say("")
+        say("  " + Style.bold("Scan with the receiving device's camera."))
+        say(f"  QR URI  : {Style.dim(qr_res.payload)}")
+        if qr_res.svg_path:
+            say("  " + Style.dim(f"QR SVG saved: {qr_res.svg_path}"))
+        if qr_res.png_path:
+            say("  " + Style.dim(f"QR PNG saved: {qr_res.png_path}"))
+        say("")
+
+    say(f"  Engine  : {Style.cyan(engine)}")
+    if payload:
+        say(f"  Item    : {payload}")
+    say(f"  Status  : {Style.yellow('Waiting for receiver...')}")
+    say("")
+
+    say("  " + Style.bold("Fallback command:"))
     say("    " + Style.cyan(f"wormcroc get {code}"))
     if engine == "croc":
         say("    " + Style.dim(f"croc {code}"))
@@ -203,14 +244,6 @@ def _announce_send(
 
     if not have("wormhole") or not have("croc"):
         say("  " + Style.dim("(the receiver only needs one of the two engines)"))
-
-    if qr_res:
-        say("")
-        say(qr_res.terminal)
-        if qr_res.svg_path:
-            say("  " + Style.dim(f"QR SVG saved: {qr_res.svg_path}"))
-        if qr_res.png_path:
-            say("  " + Style.dim(f"QR PNG saved: {qr_res.png_path}"))
 
     say("")
     say(rule())
@@ -270,6 +303,17 @@ def do_send(
         save_svg = qr_fmt in ("svg", "both")
         save_png = qr_fmt in ("png", "both") or qr_png
         qr_url = sl_res.url if (sl_res and sl_res.shortened) else None
+        qr_mode = cfg.get("qr_mode", "uri")
+        landing_url = (
+            cfg.get("landing_url")
+            or os.environ.get("WORMCROC_LANDING_URL")
+            or None
+        )
+        transfer_type = (
+            "text"
+            if text is not None
+            else ("folder" if len(paths) == 1 and os.path.isdir(paths[0]) else "file")
+        )
         try:
             qr_res = generate_qr(
                 code,
@@ -278,13 +322,16 @@ def do_send(
                 save_svg=save_svg,
                 save_png=save_png,
                 url=qr_url,
+                mode=qr_mode,
+                landing_url=landing_url,
+                transfer_type=transfer_type,
             )
         except Exception as exc:
             say("  " + Style.yellow(f"QR generation skipped: {exc}"))
 
     say("")
     say(f"  {Style.bold('wormcroc')} " + Style.dim(f"· {engine}") + "  →  " + payload)
-    _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res)
+    _announce_send(code, engine, qr_res=qr_res, sl_res=sl_res, payload=payload)
 
     env = dict(os.environ)
     if engine == "croc":
@@ -561,9 +608,27 @@ def build_parser() -> argparse.ArgumentParser:
     qp = sub.add_parser("qr", help="generate a QR code for an existing transfer code")
     qp.add_argument("code", help="transfer code or getcroc.com link")
     qp.add_argument("--engine", choices=("croc", "wormhole"), help="override engine detection")
+    qp.add_argument("--mode", choices=("uri", "https", "raw"), default=None, help="QR payload mode (default: uri)")
     qp.add_argument("--svg", metavar="PATH", help="save SVG QR code to this path")
     qp.add_argument("--png", metavar="PATH", help="save PNG QR code to this path")
     qp.add_argument("--no-terminal", action="store_true", help="do not print QR code in terminal")
+
+    hp = sub.add_parser("handle-uri", help="validate and receive from a wormcroc:// URI")
+    hp.add_argument("uri", help="wormcroc://receive?engine=...&code=... URI")
+    hp.add_argument("--hold", action="store_true", help="wait for Enter before exiting")
+
+    lp = sub.add_parser("launch-uri", help="open a wormcroc:// URI in a terminal window")
+    lp.add_argument("uri", help="wormcroc://receive?engine=...&code=... URI")
+    lp.add_argument("--no-hold", action="store_true", help="do not hold the terminal open after transfer")
+
+    rp = sub.add_parser("register-handler", help="register the OS wormcroc:// URL handler")
+    rp.add_argument(
+        "--termux-consent",
+        action="store_true",
+        help="allow Termux external apps in ~/.termux/termux.properties",
+    )
+
+    sub.add_parser("handler-status", help="show OS wormcroc:// URL handler registration status")
 
     cp = sub.add_parser("config", help="view or update persistent wormcroc settings")
     csub = cp.add_subparsers(dest="config_action")
@@ -590,8 +655,10 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for the wormcroc CLI."""
     argv = list(sys.argv[1:] if argv is None else argv)
 
-    # `wormcroc <path>` / `wormcroc <code>` shorthand
-    if argv and not argv[0].startswith("-") and argv[0].lower() not in COMMANDS:
+    # `wormcroc wormcroc://...` / `wormcroc <path>` / `wormcroc <code>` shorthand
+    if argv and argv[0].startswith("wormcroc://"):
+        argv = ["handle-uri", argv[0]]
+    elif argv and not argv[0].startswith("-") and argv[0].lower() not in COMMANDS:
         head = argv[0]
         if os.path.exists(os.path.expanduser(head)):
             argv = ["send"] + argv
@@ -632,6 +699,42 @@ def main(argv: list[str] | None = None) -> int:
         )
     if cmd == "qr":
         return cmd_qr(args, cfg=cfg)
+    if cmd == "handle-uri":
+        try:
+            return handle_receive_uri(args.uri, cfg=cfg, hold=args.hold)
+        except ValueError as exc:
+            die(str(exc))
+    if cmd == "launch-uri":
+        try:
+            return launch_in_terminal(args.uri, hold=not args.no_hold)
+        except (ValueError, RuntimeError) as exc:
+            die(str(exc))
+    if cmd == "register-handler":
+        res = register_url_handler(consent_termux=args.termux_consent)
+        if res.get("registered"):
+            target = res.get("target") or res.get("platform", "")
+            say(f"  {Style.green('OK')}  URL handler registered ({target})")
+            if res.get("terminal"):
+                say(f"      terminal: {res['terminal']}")
+            return 0
+        if res.get("needs_consent"):
+            say(f"  {Style.yellow('!!')}  Termux external app consent required.")
+            if res.get("message"):
+                say(f"      {res['message']}")
+            say("      Re-run with: wormcroc register-handler --termux-consent")
+            return 1
+        say(f"  {Style.yellow('!!')}  URL handler not registered: {res.get('error') or res.get('message') or res}")
+        return 1
+    if cmd == "handler-status":
+        st = handler_status()
+        reg = bool(st.get("registered"))
+        say(f"  platform : {st.get('platform', os_label())}")
+        say(f"  status   : {Style.green('registered') if reg else Style.yellow('not registered')}")
+        if st.get("target"):
+            say(f"  target   : {st['target']}")
+        if st.get("terminal"):
+            say(f"  terminal : {st['terminal']}")
+        return 0 if reg else 1
     if cmd == "config":
         return cmd_config(args)
     if cmd == "doctor":

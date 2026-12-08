@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass
 
 from .config import load_config
+from .deeplink import build_receive_uri
 from .engines import clean_code, detect_engine
 from .utils import Style, die, say
 
@@ -40,15 +41,33 @@ def _require_segno():
     return segno
 
 
-def qr_payload(code: str, engine: str, url: str | None = None) -> str:
+def qr_payload(
+    code: str,
+    engine: str,
+    url: str | None = None,
+    mode: str = "uri",
+    landing_url: str | None = None,
+    transfer_type: str | None = None,
+) -> str:
     """Return the exact payload to encode in a QR code."""
     if url:
         return url
-    if engine == "croc":
-        return f"https://getcroc.com/?code={code}"
-    if engine == "wormhole":
+    if mode == "https" and landing_url:
+        return build_receive_uri(
+            code,
+            engine,
+            transfer_type=transfer_type,
+            landing_base=landing_url,
+        )
+    if mode in ("uri", "https"):
+        return build_receive_uri(code, engine, transfer_type=transfer_type)
+    if mode == "raw":
+        if engine == "croc":
+            return f"https://getcroc.com/?code={code}"
+        if engine == "wormhole":
+            return code
         return code
-    return code
+    raise ValueError(f"unsupported QR mode: {mode!r}")
 
 
 def default_qr_export_dir() -> str:
@@ -123,10 +142,20 @@ def generate_qr(
     url: str | None = None,
     svg_path: str | None = None,
     png_path: str | None = None,
+    mode: str = "uri",
+    landing_url: str | None = None,
+    transfer_type: str | None = None,
 ) -> QRResult:
     """Generate a terminal QR code and optionally export SVG/PNG files locally."""
     segno = _require_segno()
-    payload = qr_payload(code, engine, url=url)
+    payload = qr_payload(
+        code,
+        engine,
+        url=url,
+        mode=mode,
+        landing_url=landing_url,
+        transfer_type=transfer_type,
+    )
     qr = segno.make(payload, error="m")
     terminal = render_terminal_qr(payload)
 
@@ -178,6 +207,13 @@ def cmd_qr(args, cfg: dict | None = None) -> int:
     save_svg = bool(svg_arg) or qr_format in ("svg", "both")
     save_png = bool(png_arg) or qr_format in ("png", "both")
     export_dir = cfg.get("qr_export_dir") or None
+    mode = getattr(args, "mode", None) or cfg.get("qr_mode", "uri")
+    landing_url = (
+        getattr(args, "landing_url", None)
+        or cfg.get("landing_url")
+        or os.environ.get("WORMCROC_LANDING_URL")
+        or None
+    )
 
     try:
         result = generate_qr(
@@ -188,8 +224,10 @@ def cmd_qr(args, cfg: dict | None = None) -> int:
             save_png=save_png,
             svg_path=svg_arg,
             png_path=png_arg,
+            mode=mode,
+            landing_url=landing_url,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         die(str(exc))
 
     if not no_terminal:
@@ -201,7 +239,7 @@ def cmd_qr(args, cfg: dict | None = None) -> int:
     say(f"  Payload : {Style.bold(result.payload)}")
     say(f"  Receive : {Style.green('wormcroc get ' + result.code)}")
     if result.engine == "croc":
-        say(f"  Browser : {Style.dim(result.payload)}")
+        say(f"  Browser : {Style.dim(f'https://getcroc.com/?code={result.code}')}")
     if result.svg_path:
         say(f"  SVG     : {result.svg_path}")
     if result.png_path:

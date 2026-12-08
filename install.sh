@@ -8,6 +8,8 @@
 #   WORMCROC_MIRROR_URL=https://...       override/custom mirror base URL
 #   WORMCROC_INSTALL_MODE=auto|binary|python  force binary or python mode
 #   WORMCROC_INSTALL_ENGINES=croc|wormhole|both|none  auto-install engines
+#   WORMCROC_NO_HANDLER=1                 skip OS wormcroc:// URL handler registration
+#   WORMCROC_TERMUX_EXTERNAL_APPS=1       Termux: consent to allow-external-apps = true
 set -eu
 
 REPO="https://github.com/Bvesroy/wormcroc"
@@ -503,6 +505,44 @@ else
 fi
 
 "$TARGET" doctor --no-net >/dev/null 2>&1 && ok "wormcroc doctor --no-net passed" || warn "wormcroc doctor --no-net reported warnings (run 'wormcroc doctor' for details)"
+
+# ---- URL handler -----------------------------------------------------------
+if [ "${WORMCROC_NO_HANDLER:-0}" != "1" ]; then
+  if [ "$IS_TERMUX" = "1" ]; then
+    TERMUX_CONSENT=0
+    if [ "${WORMCROC_TERMUX_EXTERNAL_APPS:-0}" = "1" ]; then
+      TERMUX_CONSENT=1
+    elif [ -t 0 ]; then
+      printf '   Enable allow-external-apps = true in ~/.termux/termux.properties for one-scan QR links? [y/N] '
+      read -r ans || ans="n"
+      case "$ans" in
+        [Yy]*) TERMUX_CONSENT=1 ;;
+      esac
+    fi
+    if [ "$TERMUX_CONSENT" = "1" ]; then
+      if "$TARGET" register-handler --termux-consent >/dev/null 2>&1; then
+        ok "registered wormcroc:// URL handler (Termux)"
+      else
+        warn "could not register wormcroc:// URL handler on Termux (run 'wormcroc register-handler --termux-consent' later)"
+      fi
+    else
+      if "$TARGET" register-handler >/dev/null 2>&1; then
+        ok "registered wormcroc:// URL handler (Termux)"
+      else
+        warn "could not register wormcroc:// URL handler on Termux (run 'wormcroc register-handler' later)"
+      fi
+      say "   note: to open wormcroc:// links from a browser/camera on Termux, set"
+      say "         allow-external-apps = true in ~/.termux/termux.properties"
+      say "         (or run: wormcroc register-handler --termux-consent)"
+    fi
+  else
+    if "$TARGET" register-handler >/dev/null 2>&1; then
+      ok "registered wormcroc:// URL handler"
+    else
+      warn "could not register wormcroc:// URL handler (headless/no desktop? run 'wormcroc register-handler' later)"
+    fi
+  fi
+fi
 
 say "  ------------------------------------------------------------"
 say "  done.  start with:  wormcroc"

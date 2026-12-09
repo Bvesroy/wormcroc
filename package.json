@@ -1,6 +1,6 @@
 {
   "name": "wormcroc",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Universal, intelligent file transfer platform combining croc, Magic Wormhole, LocalSend v2, Lightning P2P, fsend, Syncthing, and FilePizza.",
   "license": "MIT",
   "author": "Bvesroy",
@@ -29,6 +29,8 @@
     "bin/wormcroc.js",
     "wormcroc.py",
     "SHA256SUMS",
+    "AGENT_LOG.md",
+    "skills/wc/SKILL.md",
     "README.md",
     "LICENSE"
   ],

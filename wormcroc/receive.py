@@ -6,7 +6,11 @@ import subprocess
 import sys
 import tempfile
 
+import time
+from .adapters import get_default_registry
+from .chunking import verify_file
 from .config import default_downloads_dir, load_config
+from .store import record_history
 from .engines import (
     clean_code,
     croc_uses_env_secret,
@@ -137,6 +141,7 @@ def do_recv(
 
     staging_dir = tempfile.mkdtemp(prefix=".wormcroc-staging-", dir=abs_dest)
     rc = 1
+    t0 = time.monotonic()
     try:
         try:
             if engine == "croc":
@@ -146,13 +151,19 @@ def do_recv(
                     env["CROC_SECRET"] = code
                 else:
                     cmd.append(code)
-                rc = subprocess.call(cmd, cwd=staging_dir, env=env)
-            else:
+                rc = subprocess.run(cmd, cwd=staging_dir, env=env).returncode
+            elif engine == "wormhole":
                 cmd = [engine_binary("wormhole"), "receive"]
                 if yes:
                     cmd.append("--accept-file")
                 cmd += ["-o", staging_dir, code]
-                rc = subprocess.call(cmd)
+                rc = subprocess.run(cmd).returncode
+            else:
+                adapter = get_default_registry().get(engine)
+                if adapter is None or not adapter.is_available():
+                    die(f"{engine} is not installed or unavailable")
+                res = adapter.receive(code, dest=staging_dir)
+                rc = 0 if res.ok else 1
         except KeyboardInterrupt:
             say("\n  cancelled")
             rc = 130
@@ -165,9 +176,22 @@ def do_recv(
                     f"  transfer interrupted or failed (exit code {rc}); partial files cleaned up"
                 )
             )
+            try:
+                record_history(
+                    direction="receive",
+                    engine=engine,
+                    filename=code,
+                    status="failed",
+                    duration_seconds=round(time.monotonic() - t0, 3),
+                )
+            except Exception:
+                pass
             return rc
 
         saved_paths: list[str] = []
+        total_bytes = 0
+        file_hash = ""
+        hash_alg = ""
         for name in sorted(os.listdir(staging_dir)):
             src_path = os.path.join(staging_dir, name)
             target_path = resolve_collision(
@@ -183,9 +207,30 @@ def do_recv(
                     os.remove(target_path)
             shutil.move(src_path, target_path)
             saved_paths.append(target_path)
+            if os.path.isfile(target_path):
+                total_bytes += os.path.getsize(target_path)
+                try:
+                    vinfo = verify_file(target_path)
+                    file_hash = vinfo.get("primary_hash", "")
+                    hash_alg = vinfo.get("algorithm", "")
+                except Exception:
+                    pass
 
         for p in saved_paths:
             say("  " + Style.green("saved: ") + p)
+        try:
+            record_history(
+                direction="receive",
+                engine=engine,
+                filename=", ".join(os.path.basename(p) for p in saved_paths) or code,
+                size_bytes=total_bytes,
+                status="completed",
+                hash_alg=hash_alg,
+                file_hash=file_hash,
+                duration_seconds=round(time.monotonic() - t0, 3),
+            )
+        except Exception:
+            pass
         return 0
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)

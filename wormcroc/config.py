@@ -19,6 +19,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "qr_mode": "uri",
     "landing_url": "",
     "overwrite_policy": "rename",
+    "custom_code_prompt": True,
     "shortlink": {
         "provider": "none",
         "endpoint": "",

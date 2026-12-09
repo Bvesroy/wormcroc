@@ -34,6 +34,7 @@ from .config import (
     set_config_value,
 )
 from .engines import (
+    build_custom_code,
     clean_code,
     croc_uses_env_secret,
     detect_engine,
@@ -44,6 +45,7 @@ from .engines import (
     make_zip,
     require_engine,
     select_engine,
+    validate_custom_code,
 )
 from .qr import cmd_qr, generate_qr
 from .queue_mgr import TransferQueue
@@ -75,6 +77,7 @@ from .utils import (
 COMMANDS = {
     "send", "upload", "put",
     "get", "recv", "receive", "download", "fetch",
+    "code", "create-code",
     "qr", "config",
     "handle-uri", "launch-uri", "register-handler", "handler-status",
     "doctor", "update", "menu", "help",
@@ -88,6 +91,8 @@ EPILOG = """examples:
   wormcroc                                  open the interactive menu
   wormcroc send report.pdf                   send a file
   wormcroc send --wormhole report.pdf        send with magic-wormhole
+  wormcroc send --code my-secret report.pdf  send with a custom receiving code
+  wormcroc code my-secret                    create custom croc & wormhole codes
   wormcroc send --qr --qr-png report.pdf     show terminal QR + save SVG & PNG
   wormcroc send --short-link report.pdf      create a short link (if configured)
   wormcroc send ~/Downloads/photos/          send a whole folder
@@ -317,6 +322,31 @@ def _record_send_history(
         pass
 
 
+def _prompt_optional_custom_code(engine: str, cfg: dict[str, Any]) -> str | None:
+    """Optionally prompt the user to create a custom receiving code for croc or wormhole."""
+    if engine not in ("croc", "wormhole"):
+        return None
+    if not cfg.get("custom_code_prompt", True):
+        return None
+    hint = (
+        "6+ chars, e.g. my-secret"
+        if engine == "croc"
+        else "e.g. 42-my-secret or my-secret"
+    )
+    while True:
+        raw = prompt(f"  custom receiving code ({hint}; Enter for auto) › ")
+        if raw is None or not raw.strip():
+            return None
+        try:
+            normalized = validate_custom_code(engine, raw)
+        except ValueError as exc:
+            say("  " + Style.yellow(str(exc)))
+            continue
+        if normalized != raw.strip():
+            say("  " + Style.dim(f"using custom {engine} code: {normalized}"))
+        return normalized
+
+
 def do_send(
     paths: list[str],
     engine: str | None = None,
@@ -325,6 +355,7 @@ def do_send(
     qr_png: bool = False,
     short_link: bool = False,
     custom_code: str | None = None,
+    code_prefix: str | None = None,
     cfg: dict[str, Any] | None = None,
     interactive: bool = False,
     to_target: str | None = None,
@@ -423,7 +454,18 @@ def do_send(
         return rc
 
     tmp_zip = None
-    code = custom_code or gen_code(engine)
+    if custom_code or code_prefix:
+        try:
+            code = build_custom_code(engine, custom_code, prefix=code_prefix)
+        except ValueError as exc:
+            if json_output:
+                print(json.dumps({"ok": False, "engine": engine, "error": str(exc)}, indent=2))
+                return 1
+            die(str(exc))
+    elif interactive:
+        code = _prompt_optional_custom_code(engine, cfg) or gen_code(engine)
+    else:
+        code = gen_code(engine)
     if text is not None:
         payload = f"text ({len(text)} chars)"
     else:
@@ -482,6 +524,22 @@ def do_send(
                 landing_url=landing_url,
                 transfer_type=transfer_type,
             )
+        except ValueError:
+            if engine == "croc" and qr_mode != "raw" and qr_url is None and landing_url is None:
+                try:
+                    qr_res = generate_qr(
+                        code,
+                        engine,
+                        export_dir=cfg.get("qr_export_dir") or None,
+                        save_svg=save_svg,
+                        save_png=save_png,
+                        mode="raw",
+                        transfer_type=transfer_type,
+                    )
+                except Exception as exc:
+                    say("  " + Style.yellow(f"QR generation skipped: {exc}"))
+            else:
+                say("  " + Style.yellow("QR generation skipped: invalid transfer code for QR URI"))
         except Exception as exc:
             say("  " + Style.yellow(f"QR generation skipped: {exc}"))
 
@@ -538,6 +596,75 @@ def do_send(
             out["reason"] = route_decision.reason
         print(json.dumps(out, indent=2))
     return rc
+
+
+def cmd_code(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> int:
+    """Create and validate custom receiving codes for croc and/or magic-wormhole."""
+    cfg = cfg if cfg is not None else load_config()
+    json_out = bool(getattr(args, "json_output", False))
+    engine_opt = getattr(args, "engine", None)
+    phrase = getattr(args, "phrase", None)
+    prefix = getattr(args, "prefix", None)
+    want_qr = bool(getattr(args, "qr", False))
+
+    if engine_opt in ("croc", "wormhole"):
+        targets = [engine_opt]
+    else:
+        targets = ["croc", "wormhole"]
+
+    codes: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    for eng in targets:
+        try:
+            codes[eng] = build_custom_code(eng, phrase, prefix=prefix)
+        except ValueError as exc:
+            errors[eng] = str(exc)
+
+    if not codes:
+        msg = "; ".join(f"{eng}: {err}" for eng, err in errors.items())
+        if json_out:
+            print(json.dumps({"ok": False, "error": msg, "errors": errors}, indent=2))
+            return 1
+        die(msg)
+
+    if json_out:
+        out: dict[str, Any] = {"ok": True, "codes": codes}
+        if len(codes) == 1:
+            only_eng, only_code = next(iter(codes.items()))
+            out["engine"] = only_eng
+            out["code"] = only_code
+        if errors:
+            out["errors"] = errors
+        print(json.dumps(out, indent=2))
+        return 0
+
+    say("")
+    for eng, code in codes.items():
+        say(f"  {Style.bold(eng):<18} {Style.cyan(code)}")
+        say("    " + Style.dim(f"send   : wormcroc send --{eng} --code {code} <file>"))
+        say("    " + Style.dim(f"receive: wormcroc get --{eng} {code}"))
+        if want_qr:
+            try:
+                qmode = cfg.get("qr_mode", "uri")
+                try:
+                    qres = generate_qr(code, eng, save_svg=False, save_png=False, mode=qmode)
+                except ValueError:
+                    qres = generate_qr(code, eng, save_svg=False, save_png=False, mode="raw")
+                say("")
+                say(qres.terminal)
+            except Exception as exc:
+                say("    " + Style.yellow(f"QR skipped: {exc}"))
+        say("")
+
+    for eng, err in errors.items():
+        say("  " + Style.yellow(f"{eng} skipped: {err}"))
+
+    if len(codes) == 1:
+        only_code = next(iter(codes.values()))
+        copied = copy_to_clipboard(only_code)
+        if copied:
+            say(Style.dim(f"  code copied to your clipboard ({copied})"))
+    return 0
 
 
 def cmd_config(args: argparse.Namespace) -> int:
@@ -605,7 +732,7 @@ def show_menu(cfg: dict[str, Any] | None = None) -> None:
     say("   " + Style.bold("11") + "  Device manager             " + Style.dim("identity, trust & revoke"))
     say("   " + Style.bold("12") + "  Configuration              " + Style.dim("preferences & short links"))
     say("   " + Style.bold("13") + "  Doctor & diagnostics       " + Style.dim("engines, relays, URL handler"))
-    say("   " + Style.bold(" t") + "  Send text   " + Style.bold("v") + "  Verify file   " + Style.bold("q") + "  Quit")
+    say("   " + Style.bold(" t") + "  Send text   " + Style.bold("c") + "  Custom code   " + Style.bold("v") + "  Verify file   " + Style.bold("q") + "  Quit")
     say(rule())
     say("  " + Style.dim("Drag a file here (or type a path) for automatic fastest-route send."))
     say("  " + Style.dim("Paste a wormcroc:// link or transfer code to receive immediately."))
@@ -844,6 +971,67 @@ def interactive() -> int:
                 do_send([], None, text=msg, cfg=cfg, interactive=True)
             except SystemExit:
                 pass
+            say("")
+            continue
+
+        if low in ("c", "code", "custom-code"):
+            eng_choice = prompt("  engine: [1] croc  [2] wormhole  [3] both [3] › ")
+            ec = (eng_choice or "3").strip().lower()
+            if ec in ("1", "croc"):
+                selected_eng: str | None = "croc"
+            elif ec in ("2", "wormhole", "magic-wormhole"):
+                selected_eng = "wormhole"
+            else:
+                selected_eng = None
+            phrase_in = prompt("  custom phrase (Enter for random) › ")
+            prefix_in = prompt("  optional prefix (Enter to skip) › ")
+            phrase_val = phrase_in.strip() if phrase_in and phrase_in.strip() else None
+            prefix_val = prefix_in.strip() if prefix_in and prefix_in.strip() else None
+            target_engines = [selected_eng] if selected_eng else ["croc", "wormhole"]
+            created: dict[str, str] = {}
+            for eng_name in target_engines:
+                try:
+                    created[eng_name] = build_custom_code(eng_name, phrase_val, prefix=prefix_val)
+                except ValueError as exc:
+                    say("  " + Style.yellow(f"{eng_name}: {exc}"))
+            if created:
+                say("")
+                for eng_name, c_val in created.items():
+                    say(f"  {Style.bold(eng_name):<18} {Style.cyan(c_val)}")
+                    say("    " + Style.dim(f"send   : wormcroc send --{eng_name} --code {c_val} <file>"))
+                    say("    " + Style.dim(f"receive: wormcroc get --{eng_name} {c_val}"))
+                if len(created) == 1:
+                    only_c = next(iter(created.values()))
+                    copied = copy_to_clipboard(only_c)
+                    if copied:
+                        say(Style.dim(f"  code copied to your clipboard ({copied})"))
+                say("")
+                act = prompt("  use now? [s]end file / [r]eceive / Enter to finish › ")
+                if act and act.strip().lower().startswith(("s", "r")):
+                    use_eng = selected_eng
+                    if use_eng is None:
+                        if len(created) == 1:
+                            use_eng = next(iter(created))
+                        else:
+                            pick = prompt("  which engine? [1] croc  [2] wormhole [1] › ")
+                            use_eng = "wormhole" if (pick or "").strip().startswith(("2", "w")) else "croc"
+                    use_code = created.get(use_eng)
+                    if use_code:
+                        if act.strip().lower().startswith("s"):
+                            typed = prompt(f"  [{use_eng}] drag files here or type a path › ")
+                            if typed and typed.strip():
+                                try:
+                                    paths, bad = resolve_paths(parse_file_args(typed))
+                                    if bad:
+                                        die(describe_missing(bad[0]))
+                                    do_send(paths, use_eng, custom_code=use_code, cfg=cfg, interactive=False)
+                                except SystemExit:
+                                    pass
+                        else:
+                            try:
+                                recv_flow(use_code, engine=use_eng, cfg=cfg, interactive=True)
+                            except SystemExit:
+                                pass
             say("")
             continue
 
@@ -1180,7 +1368,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--json", dest="json_output", action="store_true", help="output JSON result")
     sp.add_argument("--text", metavar="MESSAGE", help="send a short text message instead of files")
-    sp.add_argument("--code", metavar="CODE", help="use your own code phrase")
+    sp.add_argument("--code", "--custom-code", dest="code", metavar="CODE", help="optional custom receiving code phrase")
+    sp.add_argument("--code-prefix", metavar="PREFIX", help="optional prefix when generating a custom receiving code")
     sp.add_argument("--qr", dest="qr", action="store_true", default=None, help="show a QR code and save SVG")
     sp.add_argument("--no-qr", dest="qr", action="store_false", help="disable QR code display/export")
     sp.add_argument("--qr-png", action="store_true", help="also export QR code as PNG")
@@ -1195,6 +1384,15 @@ def build_parser() -> argparse.ArgumentParser:
     gp.add_argument("--overwrite", dest="overwrite_policy", action="store_const", const="overwrite", help="overwrite existing files")
     gp.add_argument("--rename", dest="overwrite_policy", action="store_const", const="rename", help="rename incoming files on collision")
     gp.add_argument("--skip", dest="overwrite_policy", action="store_const", const="skip", help="skip files that already exist")
+
+    cdp = sub.add_parser("code", aliases=["create-code"], help="create an optional custom receiving code for croc and/or wormhole")
+    cdp.add_argument("phrase", nargs="?", default=None, help="optional custom phrase (omit for generated code)")
+    cdp.add_argument("--croc", dest="engine", action="store_const", const="croc", help="create a custom croc code")
+    cdp.add_argument("--wormhole", dest="engine", action="store_const", const="wormhole", help="create a custom magic-wormhole code")
+    cdp.add_argument("--both", dest="engine", action="store_const", const="both", help="create custom codes for both croc and wormhole (default)")
+    cdp.add_argument("--prefix", metavar="PREFIX", help="optional prefix for generated codes")
+    cdp.add_argument("--qr", action="store_true", help="render terminal QR code")
+    cdp.add_argument("--json", dest="json_output", action="store_true", help="output JSON")
 
     qp = sub.add_parser("qr", help="generate a QR code for an existing transfer code")
     qp.add_argument("code", help="transfer code or getcroc.com link")
@@ -1366,6 +1564,7 @@ def main(argv: list[str] | None = None) -> int:
             qr_png=args.qr_png,
             short_link=args.short_link,
             custom_code=args.code,
+            code_prefix=getattr(args, "code_prefix", None),
             cfg=cfg,
             interactive=False,
             to_target=getattr(args, "to_target", None),
@@ -1373,6 +1572,8 @@ def main(argv: list[str] | None = None) -> int:
             priority=getattr(args, "priority", "normal"),
             json_output=getattr(args, "json_output", False),
         )
+    if cmd in ("code", "create-code"):
+        return cmd_code(args, cfg=cfg)
     if cmd in ("get", "recv", "receive", "download", "fetch"):
         return do_recv(
             args.code,

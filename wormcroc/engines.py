@@ -168,6 +168,11 @@ INSTALL_HINTS: dict[str, dict[str, str]] = {
 }
 
 
+_CUSTOM_CODE_ALLOWED_RE = re.compile(r"^[A-Za-z0-9 _-]+$")
+_WORMHOLE_PREFIX_RE = re.compile(r"^(\d+)-(.+)$")
+_CROC_MIN_CODE_LEN = 6
+
+
 def gen_code(engine: str) -> str:
     """Generate a transfer code: ``word-word-word`` for croc, ``N-word-word`` for wormhole."""
     if engine == "wormhole":
@@ -175,6 +180,109 @@ def gen_code(engine: str) -> str:
             _RNG.randint(1, 999), _RNG.choice(WORDS), _RNG.choice(WORDS)
         )
     return "{}-{}-{}".format(_RNG.choice(WORDS), _RNG.choice(WORDS), _RNG.choice(WORDS))
+
+
+def _sanitize_code_fragment(raw: str) -> str:
+    """Normalize a user-supplied phrase into a safe hyphenated code fragment."""
+    cleaned = raw.strip().strip("'\"").strip()
+    if not cleaned:
+        raise ValueError("custom code cannot be empty")
+    if any(ch in cleaned for ch in ("\n", "\r", "\0")) or ".." in cleaned:
+        raise ValueError("custom code contains invalid characters")
+    if not _CUSTOM_CODE_ALLOWED_RE.fullmatch(cleaned):
+        raise ValueError(
+            "custom code may only contain letters, digits, spaces, '-' and '_'"
+        )
+    normalized = re.sub(r"[\s_]+", "-", cleaned)
+    normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
+    if not normalized:
+        raise ValueError("custom code cannot be empty")
+    return normalized
+
+
+def validate_custom_code(
+    engine: str,
+    raw_code: str,
+    *,
+    auto_prefix_wormhole: bool = True,
+) -> str:
+    """Validate and normalize a custom receiving code for ``croc`` or ``wormhole``.
+
+    For ``wormhole``, codes must start with ``<number>-<phrase>``; if no numeric
+    nameplate prefix is supplied and *auto_prefix_wormhole* is True, a random
+    nameplate (``1..999``) is prepended automatically.
+    For ``croc``, codes must be at least 6 characters long.
+    """
+    if engine not in ("croc", "wormhole"):
+        raise ValueError(f"custom codes are only supported for croc and wormhole, not {engine!r}")
+
+    normalized = _sanitize_code_fragment(raw_code)
+
+    if engine == "wormhole":
+        m = _WORMHOLE_PREFIX_RE.fullmatch(normalized)
+        if m:
+            nameplate = int(m.group(1))
+            phrase = m.group(2).strip("-")
+            if nameplate < 1:
+                raise ValueError("wormhole code nameplate number must be >= 1 (e.g. '7-my-code')")
+            if not phrase:
+                raise ValueError("wormhole code must include a phrase after '<number>-'")
+            return f"{nameplate}-{phrase}"
+        if auto_prefix_wormhole:
+            return f"{_RNG.randint(1, 999)}-{normalized}"
+        raise ValueError("wormhole code must start with '<number>-' (e.g. '42-my-code')")
+
+    if len(normalized) < _CROC_MIN_CODE_LEN:
+        raise ValueError(
+            f"croc custom code must be at least {_CROC_MIN_CODE_LEN} characters (got {len(normalized)})"
+        )
+    return normalized
+
+
+def build_custom_code(
+    engine: str,
+    phrase: str | None = None,
+    *,
+    prefix: str | None = None,
+    words: int = 2,
+    auto_prefix_wormhole: bool = True,
+) -> str:
+    """Create a transfer code from an optional custom *phrase* and/or *prefix*."""
+    clean_prefix = _sanitize_code_fragment(prefix) if (prefix and prefix.strip()) else ""
+    if phrase and phrase.strip():
+        raw = phrase.strip()
+        if clean_prefix:
+            frag = _sanitize_code_fragment(raw)
+            if engine == "wormhole":
+                m = _WORMHOLE_PREFIX_RE.fullmatch(frag)
+                if m:
+                    raw = f"{int(m.group(1))}-{clean_prefix}-{m.group(2)}"
+                elif _WORMHOLE_PREFIX_RE.fullmatch(clean_prefix):
+                    raw = f"{clean_prefix}-{frag}"
+                else:
+                    raw = f"{clean_prefix}-{frag}"
+            else:
+                raw = f"{clean_prefix}-{frag}"
+        return validate_custom_code(
+            engine, raw, auto_prefix_wormhole=auto_prefix_wormhole
+        )
+
+    if clean_prefix:
+        word_count = max(1, words)
+        chosen = [_RNG.choice(WORDS) for _ in range(word_count)]
+        if engine == "wormhole":
+            m = _WORMHOLE_PREFIX_RE.fullmatch(clean_prefix)
+            if m:
+                candidate = f"{int(m.group(1))}-{m.group(2)}-{'-'.join(chosen)}"
+            else:
+                candidate = f"{_RNG.randint(1, 999)}-{clean_prefix}-{'-'.join(chosen)}"
+            return validate_custom_code(engine, candidate, auto_prefix_wormhole=True)
+        candidate = f"{clean_prefix}-{'-'.join(chosen)}"
+        while len(candidate) < _CROC_MIN_CODE_LEN:
+            candidate += f"-{_RNG.choice(WORDS)}"
+        return validate_custom_code(engine, candidate)
+
+    return gen_code(engine)
 
 
 def clean_code(s: str) -> str:
@@ -197,7 +305,7 @@ def clean_code(s: str) -> str:
 
 def detect_engine(code: str) -> str | None:
     """Detect engine from code shape: wormhole starts with digits, croc is 3+ words."""
-    if re.match(r"^\d+-[A-Za-z0-9]+(-[A-Za-z0-9]+)+$", code):
+    if re.match(r"^\d+-[A-Za-z0-9]+(-[A-Za-z0-9]+)*$", code):
         return "wormhole"
     if re.match(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+){2,}$", code):
         return "croc"

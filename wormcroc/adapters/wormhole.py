@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..engines import gen_code, make_zip
+from ..engines import gen_code, make_zip, validate_custom_code
 from ..utils import have
 from .base import Capability, EngineAdapter, SecurityContract, TransferResult
 
@@ -121,7 +121,16 @@ class WormholeAdapter(EngineAdapter):
                     error=f"path not found: {p}",
                 )
 
-        use_code = code or gen_code("wormhole")
+        try:
+            use_code = (
+                validate_custom_code("wormhole", code) if code else gen_code("wormhole")
+            )
+        except ValueError as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error=str(exc),
+            )
         tmp_zip: str | None = None
         t0 = time.monotonic()
         try:

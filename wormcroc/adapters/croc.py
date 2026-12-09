@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..engines import gen_code
+from ..engines import gen_code, validate_custom_code
 from ..utils import have
 from .base import Capability, EngineAdapter, SecurityContract, TransferResult
 
@@ -154,7 +154,15 @@ class CrocAdapter(EngineAdapter):
                     error=f"path not found: {p}",
                 )
 
-        use_code = code or gen_code("croc")
+        try:
+            use_code = validate_custom_code("croc", code) if code else gen_code("croc")
+        except ValueError as exc:
+            return TransferResult(
+                ok=False,
+                engine=self.name,
+                error=str(exc),
+            )
+
         cmd: list[str] = ["croc", "--yes", "--no-update-check"]
         if kwargs.get("offline"):
             cmd.append("--local")
@@ -162,7 +170,11 @@ class CrocAdapter(EngineAdapter):
         if relay:
             cmd.extend(["--relay", str(relay)])
         cmd.append("send")
-        cmd.extend(["--code", use_code])
+        env = os.environ.copy()
+        if self.uses_env_secret():
+            env["CROC_SECRET"] = use_code
+        else:
+            cmd.extend(["--code", use_code])
         if kwargs.get("zip_folder"):
             cmd.append("--zip")
         if text is not None:
@@ -174,6 +186,7 @@ class CrocAdapter(EngineAdapter):
         try:
             proc = subprocess.run(
                 cmd,
+                env=env,
                 capture_output=bool(kwargs.get("capture_output", False)),
                 text=True,
                 timeout=timeout,

@@ -353,7 +353,8 @@ wormcroc send <paths...>              Send files or a folder
   --offline                           Prefer offline/LAN-capable engines
   --priority critical|high|normal|low Queue priority
   --text "message"                    Send a short text message
-  --code <phrase>                     Use a custom transfer code
+  --code, --custom-code <phrase>      Optional custom receiving code (croc / wormhole)
+  --code-prefix <prefix>              Optional prefix for generated receiving code
   --qr / --no-qr                      Print terminal QR + save SVG
   --qr-png                            Also save QR as PNG
   --short-link                        Shorten croc browser URL (Shlink/YOURLS)
@@ -379,6 +380,7 @@ wormcroc daemon start|stop|status     Manage background transfer daemon
 wormcroc relay status|check           Probe croc/wormhole/custom relays
 
 wormcroc qr <code> [--engine ...] [--mode uri|https|raw] [--svg PATH] [--png PATH] [--no-terminal]
+wormcroc code [PHRASE] [--croc|--wormhole|--both] [--prefix PREFIX] [--qr] [--json]
 wormcroc handle-uri <uri>             Validate & execute a wormcroc:// receive URI
 wormcroc launch-uri <uri>             Open a terminal & run handle-uri
 wormcroc register-handler [--termux-consent]

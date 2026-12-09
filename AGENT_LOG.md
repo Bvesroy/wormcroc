@@ -13,6 +13,14 @@ Read the latest entries before editing, and prepend a new entry after every chan
 
 ## Change Log
 
+### 2026-12-09 23:18 IST — v3.1.0 — Optional Custom Receiving Codes for Croc & Wormhole (Antigravity)
+- **Changes:**
+  - Added `validate_custom_code()`, `build_custom_code()`, and 2-part wormhole `detect_engine()` support in `wormcroc/engines.py` (enforces 6+ chars for `croc`, preserves `N-phrase` or auto-prefixes `1..999` nameplate for `wormhole`, rejects unsafe chars).
+  - Fixed `CrocAdapter.send()` in `wormcroc/adapters/croc.py` to pass `CROC_SECRET` on `croc >= 11.7.0`, and wired `validate_custom_code()` into `CrocAdapter` and `WormholeAdapter`.
+  - Added `wormcroc code` (`create-code`) subcommand, `--custom-code` / `--code-prefix` flags on `send`, optional interactive prompt (`custom_code_prompt` in `wormcroc/config.py`) + `c` menu option in `wormcroc/cli.py`, QR `raw` fallback for single-word `croc` codes, `tests/test_custom_code.py`, and E2E test in `tests/test_e2e.py`; bumped version to `3.1.0`.
+- **Verified:** `python3 scripts/build_single.py --check`, `node bin/wormcroc.js --version` (`wormcroc 3.1.0`), local `pytest -q` (**134 passed, 3 skipped**), Instabox Debian `pytest -q` (**136 passed, 1 skipped**), and live Mac ↔ Instabox `croc` & `wormhole` custom-code transfers (**ok**).
+- **Published:** GitHub (`ok`), GitLab (`ok`), npm (`wormcroc@3.1.0`).
+
 ### 2026-12-09 07:15 IST — v3.0.1 — Add `/wc` skill and `AGENT_LOG.md` (Antigravity)
 - **Changes:** Created `/wc` skill (`~/.agents/skills/wc/SKILL.md`, `.agents/skills/wc/SKILL.md`, `skills/wc/SKILL.md`) and `AGENT_LOG.md`; bumped version to `3.0.1` and bundled `skills/wc/SKILL.md` + `AGENT_LOG.md` in `package.json`.
 - **Verified:** `python3 scripts/build_single.py --check`, `node bin/wormcroc.js --version` (`wormcroc 3.0.1`).

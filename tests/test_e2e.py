@@ -196,3 +196,58 @@ def test_e2e_wormhole_file_multifile_and_text(tmp_path):
     assert s_rc == 0, f"wormhole text send failed:\n{s_out}\n{s_err}"
     assert r_rc == 0, f"wormhole text get failed:\n{r_out}\n{r_err}"
     assert "hello wormhole text" in (r_out + r_err)
+
+
+def test_e2e_custom_receiving_codes_croc_and_wormhole(tmp_path):
+    if shutil.which("croc") is None or shutil.which("wormhole") is None:
+        pytest.skip("both croc and wormhole required")
+
+    import json as _json
+
+    env = os.environ.copy()
+    env["WORMCROC_CONFIG"] = str(tmp_path / "cfg.json")
+
+    # 1. Create custom codes for both croc and wormhole via `wormcroc code`
+    r_code = subprocess.run(
+        [sys.executable, str(SINGLE_FILE), "code", "--both", "--json", f"e2e custom {os.getpid()}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert r_code.returncode == 0, r_code.stderr
+    codes = _json.loads(r_code.stdout)["codes"]
+    croc_code = codes["croc"]
+    wh_code = codes["wormhole"]
+    assert croc_code == f"e2e-custom-{os.getpid()}"
+    assert wh_code.endswith(f"-e2e-custom-{os.getpid()}")
+
+    # 2. Live croc transfer using --custom-code
+    src_croc = tmp_path / "custom_croc.txt"
+    src_croc.write_text("custom croc ok\n", encoding="utf-8")
+    dest_croc = tmp_path / "dest_croc"
+    dest_croc.mkdir()
+
+    s_rc, s_out, s_err, r_rc, r_out, r_err = _run_loopback_transfer(
+        [sys.executable, str(SINGLE_FILE), "send", "--croc", "--no-qr", "--custom-code", croc_code, str(src_croc)],
+        [sys.executable, str(SINGLE_FILE), "get", "--croc", "-o", str(dest_croc), croc_code],
+        env=env,
+    )
+    assert s_rc == 0, f"croc custom send failed:\n{s_out}\n{s_err}"
+    assert r_rc == 0, f"croc custom get failed:\n{r_out}\n{r_err}"
+    assert (dest_croc / "custom_croc.txt").read_text(encoding="utf-8") == "custom croc ok\n"
+
+    # 3. Live wormhole transfer using auto-detected custom code
+    src_wh = tmp_path / "custom_wh.txt"
+    src_wh.write_text("custom wormhole ok\n", encoding="utf-8")
+    dest_wh = tmp_path / "dest_wh"
+    dest_wh.mkdir()
+
+    s_rc2, s_out2, s_err2, r_rc2, r_out2, r_err2 = _run_loopback_transfer(
+        [sys.executable, str(SINGLE_FILE), "send", "--wormhole", "--no-qr", "--custom-code", wh_code, str(src_wh)],
+        [sys.executable, str(SINGLE_FILE), "get", "-o", str(dest_wh), wh_code],
+        env=env,
+    )
+    assert s_rc2 == 0, f"wormhole custom send failed:\n{s_out2}\n{s_err2}"
+    assert r_rc2 == 0, f"wormhole custom get failed:\n{r_out2}\n{r_err2}"
+    assert (dest_wh / "custom_wh.txt").read_text(encoding="utf-8") == "custom wormhole ok\n"

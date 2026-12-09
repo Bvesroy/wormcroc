@@ -248,6 +248,8 @@ def _path_candidates(raw: str) -> list[str]:
         if netloc and netloc not in ("", "localhost"):
             if re.match(r"^[A-Za-z]:$", netloc):
                 p = f"{netloc}{p}"
+            elif re.match(r"^[A-Za-z]:[\\/]", netloc) and not p:
+                p = netloc
             else:
                 p = f"//{netloc}{p}"
         add(p)

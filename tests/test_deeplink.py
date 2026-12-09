@@ -224,7 +224,7 @@ def test_register_and_status_macos_bundle_structure(tmp_path, monkeypatch):
 
     after = deeplink.handler_status()
     assert after["registered"] is True
-    assert after["target"] == str(app_bundle)
+    assert Path(after["target"]) == app_bundle
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS osacompile test only runs on Darwin")
@@ -259,7 +259,7 @@ def test_register_and_status_macos_osacompile_bundle(tmp_path, monkeypatch):
 
     after = deeplink.handler_status()
     assert after["registered"] is True
-    assert after["target"] == str(app_bundle)
+    assert Path(after["target"]) == app_bundle
 
 
 # ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import stat
 import time
 from pathlib import Path
@@ -126,7 +127,8 @@ class TestDaemonServiceHTTP:
                 notifications=False,
             )
             assert token_file.is_file()
-            assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+            if os.name != "nt":
+                assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
 
             svc.start_servers()
             try:

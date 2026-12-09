@@ -145,7 +145,8 @@ class TestSecurity:
         assert ident["device_id"].startswith("wc-")
         assert ident["device_name"] == "test-node"
         assert id_file.is_file()
-        assert stat.S_IMODE(id_file.stat().st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(id_file.stat().st_mode) == 0o600
 
         # Reloading returns the exact same identity
         ident2 = load_or_create_identity(path=id_file)

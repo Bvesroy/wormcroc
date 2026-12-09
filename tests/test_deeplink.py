@@ -152,6 +152,7 @@ def test_register_and_status_linux(tmp_path, monkeypatch):
 
 def test_register_and_status_termux_consent(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("PREFIX", "/data/data/com.termux/files/usr")
     monkeypatch.setattr(
         deeplink.shutil,
@@ -185,6 +186,7 @@ def test_register_and_status_termux_consent(tmp_path, monkeypatch):
 
 def test_register_and_status_macos_bundle_structure(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("PREFIX", raising=False)
     monkeypatch.setattr(deeplink, "_platform_name", lambda: "macos")
 

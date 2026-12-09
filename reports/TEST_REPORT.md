@@ -65,8 +65,8 @@ Command executed:
 
 | Platform | Status | Evidence |
 |---|---|---|
-| macOS Apple Silicon (`Darwin arm64`) | **Physically Tested** | Full 126-test suite, `osacompile` URL handler, `install.sh`, live `croc`/`wormhole`/`LocalSend` transfers |
-| Linux (`x86_64` / `ARM64`) | **Unit / Mock Tested** | `sh -n install.sh`, mocked `.desktop` & `detect_terminal` tests; CI workflow configured for `ubuntu-latest` |
-| Windows (`amd64`) | **Syntax / CI Configured** | `install.ps1` + `winreg` handler implemented; CI workflow configured for `windows-latest`; not physically executed on this host |
+| macOS Apple Silicon (`Darwin arm64`) | **Physically Tested + CI Passing** | Full 126-test suite, `osacompile` URL handler, `install.sh`, live `croc`/`wormhole`/`LocalSend` transfers, GitHub Actions `macos-latest` (Python 3.10 & 3.12) |
+| Linux (`x86_64` / `ARM64`) | **CI Passing (`ubuntu-latest`) + Mock Tested** | GitHub Actions `ubuntu-latest` (Python 3.10 & 3.12) passing all tests + `sh -n install.sh` |
+| Windows (`amd64`) | **CI Passing (`windows-latest`)** | GitHub Actions `windows-latest` (Python 3.10 & 3.12) passing all tests + UTF-8 console + `winreg` + `file://` path tests |
 | Android / Termux | **Mock Tested** | Consent-gated `termux.properties` & `RUN_COMMAND` intent logic unit-tested; not physically executed on Android hardware |
 | iOS | **Documented Unsupported** | Explicitly documented in `web/index.html` and `docs/ONE_SCAN_QR.md` (no terminal environment) |

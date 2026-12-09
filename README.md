@@ -47,6 +47,14 @@ irm https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.ps1 | iex
 
 Open a **new** terminal afterwards so the `PATH` change takes effect.
 
+### npm (Node.js 14+ + Python 3.8+)
+
+```sh
+npm install -g wormcroc
+# or run without installing globally:
+npx wormcroc
+```
+
 ### Optional: BLAKE3 hardware-accelerated hashing
 
 ```sh

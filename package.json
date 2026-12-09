@@ -1,0 +1,39 @@
+{
+  "name": "wormcroc",
+  "version": "3.0.0",
+  "description": "Universal, intelligent file transfer platform combining croc, Magic Wormhole, LocalSend v2, Lightning P2P, fsend, Syncthing, and FilePizza.",
+  "license": "MIT",
+  "author": "Bvesroy",
+  "homepage": "https://github.com/Bvesroy/wormcroc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Bvesroy/wormcroc.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Bvesroy/wormcroc/issues"
+  },
+  "keywords": [
+    "file-transfer",
+    "p2p",
+    "croc",
+    "magic-wormhole",
+    "localsend",
+    "quic",
+    "qr",
+    "cli"
+  ],
+  "bin": {
+    "wormcroc": "bin/wormcroc.js"
+  },
+  "files": [
+    "bin/wormcroc.js",
+    "wormcroc.py",
+    "SHA256SUMS",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "preferGlobal": true
+}

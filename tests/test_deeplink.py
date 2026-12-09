@@ -152,6 +152,7 @@ def test_register_and_status_linux(tmp_path, monkeypatch):
 
 def test_register_and_status_termux_consent(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("PREFIX", "/data/data/com.termux/files/usr")
     monkeypatch.setattr(
         deeplink.shutil,
@@ -185,6 +186,7 @@ def test_register_and_status_termux_consent(tmp_path, monkeypatch):
 
 def test_register_and_status_macos_bundle_structure(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("PREFIX", raising=False)
     monkeypatch.setattr(deeplink, "_platform_name", lambda: "macos")
 
@@ -222,7 +224,7 @@ def test_register_and_status_macos_bundle_structure(tmp_path, monkeypatch):
 
     after = deeplink.handler_status()
     assert after["registered"] is True
-    assert after["target"] == str(app_bundle)
+    assert Path(after["target"]) == app_bundle
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS osacompile test only runs on Darwin")
@@ -257,7 +259,7 @@ def test_register_and_status_macos_osacompile_bundle(tmp_path, monkeypatch):
 
     after = deeplink.handler_status()
     assert after["registered"] is True
-    assert after["target"] == str(app_bundle)
+    assert Path(after["target"]) == app_bundle
 
 
 # ---------------------------------------------------------------------------

@@ -6,7 +6,10 @@ import hashlib
 import http.client
 import json
 import os
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 import sqlite3
 import sys
 import tempfile
@@ -159,6 +162,36 @@ def measure_hashing(size_bytes: int, chunk_size: int = _DEFAULT_CHUNK_SIZE) -> d
         "sha256_mibs": _mibs(size_bytes, sha_s),
         "sha256_digest": sha_digest,
     }
+
+
+def _windows_peak_rss_bytes() -> int:
+    """Best-effort peak RSS bytes on Windows via GetProcessMemoryInfo."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = _PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        proc = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
+        if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(counters), counters.cb):  # type: ignore[attr-defined]
+            return int(counters.PeakWorkingSetSize)
+    except Exception:
+        pass
+    return 0
 
 
 def _rss_bytes(ru_maxrss: int) -> int:
@@ -506,7 +539,8 @@ def run_benchmark(
         "lightning",
     ]
 
-    ru_start = resource.getrusage(resource.RUSAGE_SELF)
+    ru_start = resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
+    cpu_start = time.process_time()
     t_total_start = time.perf_counter()
 
     disk_res = measure_disk_io(size_bytes)
@@ -534,11 +568,18 @@ def run_benchmark(
                 "throughput_mibs": None,
             }
 
-    ru_end = resource.getrusage(resource.RUSAGE_SELF)
     total_s = max(time.perf_counter() - t_total_start, 1e-9)
-    cpu_user_s = round(max(0.0, ru_end.ru_utime - ru_start.ru_utime), 6)
-    cpu_sys_s = round(max(0.0, ru_end.ru_stime - ru_start.ru_stime), 6)
-    peak_rss_bytes = _rss_bytes(ru_end.ru_maxrss)
+    if resource is not None and ru_start is not None:
+        ru_end = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_user_s = round(max(0.0, ru_end.ru_utime - ru_start.ru_utime), 6)
+        cpu_sys_s = round(max(0.0, ru_end.ru_stime - ru_start.ru_stime), 6)
+        cpu_total_s = round(cpu_user_s + cpu_sys_s, 6)
+        peak_rss_bytes = _rss_bytes(ru_end.ru_maxrss)
+    else:
+        cpu_user_s = round(max(0.0, time.process_time() - cpu_start), 6)
+        cpu_sys_s = 0.0
+        cpu_total_s = cpu_user_s
+        peak_rss_bytes = _windows_peak_rss_bytes()
 
     result: dict[str, Any] = {
         "timestamp": time.time(),

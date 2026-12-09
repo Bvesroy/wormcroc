@@ -28,9 +28,9 @@
     "localsend_verified": true
   },
   "platforms": {
-    "macos_arm64": "physically_tested",
-    "linux_x86_64": "unit_and_mock_tested",
-    "windows_amd64": "ci_configured_not_physically_tested",
+    "macos_arm64": "physically_tested_and_ci_passing",
+    "linux_x86_64": "ci_passing_ubuntu_latest",
+    "windows_amd64": "ci_passing_windows_latest",
     "android_termux": "unit_and_mock_tested",
     "ios": "explicitly_unsupported_for_auto_terminal"
   }

@@ -169,8 +169,11 @@ def notify(title: str, message: str, *, enabled: bool = True) -> bool:
     return False
 
 
-class _ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "UnixStreamServer"):
+    class _ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+else:
+    _ThreadingUnixStreamServer = None  # type: ignore[assignment,misc]
 
 
 class DaemonService:
@@ -221,7 +224,7 @@ class DaemonService:
         self._active_futures: dict[str, Future[Any]] = {}
         self._lock = threading.Lock()
         self._http_server: http.server.ThreadingHTTPServer | None = None
-        self._unix_server: _ThreadingUnixStreamServer | None = None
+        self._unix_server: Any = None
         self._http_thread: threading.Thread | None = None
         self._unix_thread: threading.Thread | None = None
         self._loop_thread: threading.Thread | None = None

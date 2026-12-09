@@ -15,6 +15,14 @@ REPO = "https://github.com/Bvesroy/wormcroc"
 WINDOWS = os.name == "nt"
 IS_TERMUX = os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
 
+if WINDOWS:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
 
 class Style:
     """ANSI terminal styling helper that respects NO_COLOR and TTY state."""
@@ -180,10 +188,16 @@ def _path_candidates(raw: str) -> list[str]:
     if a.lower().startswith("file:"):
         parsed = urllib.parse.urlparse(a)
         p = urllib.parse.unquote(parsed.path)
+        netloc = urllib.parse.unquote(parsed.netloc)
         if re.match(r"^/[A-Za-z]:", p):
             p = p[1:]
-        if parsed.netloc and parsed.netloc not in ("", "localhost"):
-            p = f"//{parsed.netloc}{p}"
+        if netloc and netloc not in ("", "localhost"):
+            if re.match(r"^[A-Za-z]:$", netloc):
+                p = f"{netloc}{p}"
+            elif re.match(r"^[A-Za-z]:[\\/]", netloc) and not p:
+                p = netloc
+            else:
+                p = f"//{netloc}{p}"
         add(p)
 
     # PowerShell drag-and-drop: & 'C:\path\file.pdf'
@@ -197,7 +211,7 @@ def _path_candidates(raw: str) -> list[str]:
         add(a)
 
     # POSIX backslash escapes (Terminal.app drag)
-    if os.sep == "/" and "\\" in a:
+    if "\\" in a:
         add(_SHELL_ESC.sub(r"\1", a))
 
     # Windows: doubled backslashes from a JSON-ish paste

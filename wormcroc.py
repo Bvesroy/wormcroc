@@ -30,7 +30,6 @@ import platform
 import plistlib
 import random
 import re
-import resource
 import secrets
 import shlex
 import shutil
@@ -69,6 +68,14 @@ __version__ = "3.0.0"
 REPO = "https://github.com/Bvesroy/wormcroc"
 WINDOWS = os.name == "nt"
 IS_TERMUX = os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+
+if WINDOWS:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 class Style:
@@ -235,10 +242,16 @@ def _path_candidates(raw: str) -> list[str]:
     if a.lower().startswith("file:"):
         parsed = urllib.parse.urlparse(a)
         p = urllib.parse.unquote(parsed.path)
+        netloc = urllib.parse.unquote(parsed.netloc)
         if re.match(r"^/[A-Za-z]:", p):
             p = p[1:]
-        if parsed.netloc and parsed.netloc not in ("", "localhost"):
-            p = f"//{parsed.netloc}{p}"
+        if netloc and netloc not in ("", "localhost"):
+            if re.match(r"^[A-Za-z]:$", netloc):
+                p = f"{netloc}{p}"
+            elif re.match(r"^[A-Za-z]:[\\/]", netloc) and not p:
+                p = netloc
+            else:
+                p = f"//{netloc}{p}"
         add(p)
 
     # PowerShell drag-and-drop: & 'C:\path\file.pdf'
@@ -252,7 +265,7 @@ def _path_candidates(raw: str) -> list[str]:
         add(a)
 
     # POSIX backslash escapes (Terminal.app drag)
-    if os.sep == "/" and "\\" in a:
+    if "\\" in a:
         add(_SHELL_ESC.sub(r"\1", a))
 
     # Windows: doubled backslashes from a JSON-ish paste
@@ -3204,6 +3217,7 @@ def do_recv(
 
     staging_dir = tempfile.mkdtemp(prefix=".wormcroc-staging-", dir=abs_dest)
     rc = 1
+    t0 = time.monotonic()
     try:
         try:
             if engine == "croc":
@@ -3213,13 +3227,19 @@ def do_recv(
                     env["CROC_SECRET"] = code
                 else:
                     cmd.append(code)
-                rc = subprocess.call(cmd, cwd=staging_dir, env=env)
-            else:
+                rc = subprocess.run(cmd, cwd=staging_dir, env=env).returncode
+            elif engine == "wormhole":
                 cmd = [engine_binary("wormhole"), "receive"]
                 if yes:
                     cmd.append("--accept-file")
                 cmd += ["-o", staging_dir, code]
-                rc = subprocess.call(cmd)
+                rc = subprocess.run(cmd).returncode
+            else:
+                adapter = get_default_registry().get(engine)
+                if adapter is None or not adapter.is_available():
+                    die(f"{engine} is not installed or unavailable")
+                res = adapter.receive(code, dest=staging_dir)
+                rc = 0 if res.ok else 1
         except KeyboardInterrupt:
             say("\n  cancelled")
             rc = 130
@@ -3232,9 +3252,22 @@ def do_recv(
                     f"  transfer interrupted or failed (exit code {rc}); partial files cleaned up"
                 )
             )
+            try:
+                record_history(
+                    direction="receive",
+                    engine=engine,
+                    filename=code,
+                    status="failed",
+                    duration_seconds=round(time.monotonic() - t0, 3),
+                )
+            except Exception:
+                pass
             return rc
 
         saved_paths: list[str] = []
+        total_bytes = 0
+        file_hash = ""
+        hash_alg = ""
         for name in sorted(os.listdir(staging_dir)):
             src_path = os.path.join(staging_dir, name)
             target_path = resolve_collision(
@@ -3250,9 +3283,30 @@ def do_recv(
                     os.remove(target_path)
             shutil.move(src_path, target_path)
             saved_paths.append(target_path)
+            if os.path.isfile(target_path):
+                total_bytes += os.path.getsize(target_path)
+                try:
+                    vinfo = verify_file(target_path)
+                    file_hash = vinfo.get("primary_hash", "")
+                    hash_alg = vinfo.get("algorithm", "")
+                except Exception:
+                    pass
 
         for p in saved_paths:
             say("  " + Style.green("saved: ") + p)
+        try:
+            record_history(
+                direction="receive",
+                engine=engine,
+                filename=", ".join(os.path.basename(p) for p in saved_paths) or code,
+                size_bytes=total_bytes,
+                status="completed",
+                hash_alg=hash_alg,
+                file_hash=file_hash,
+                duration_seconds=round(time.monotonic() - t0, 3),
+            )
+        except Exception:
+            pass
         return 0
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -7966,6 +8020,12 @@ def evaluate_routes(
 # benchmark.py
 # ==========================================================================
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
+
+
 _DEFAULT_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 
@@ -8106,6 +8166,36 @@ def measure_hashing(size_bytes: int, chunk_size: int = _DEFAULT_CHUNK_SIZE) -> d
         "sha256_mibs": _mibs(size_bytes, sha_s),
         "sha256_digest": sha_digest,
     }
+
+
+def _windows_peak_rss_bytes() -> int:
+    """Best-effort peak RSS bytes on Windows via GetProcessMemoryInfo."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = _PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        proc = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
+        if ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(counters), counters.cb):  # type: ignore[attr-defined]
+            return int(counters.PeakWorkingSetSize)
+    except Exception:
+        pass
+    return 0
 
 
 def _rss_bytes(ru_maxrss: int) -> int:
@@ -8453,7 +8543,8 @@ def run_benchmark(
         "lightning",
     ]
 
-    ru_start = resource.getrusage(resource.RUSAGE_SELF)
+    ru_start = resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
+    cpu_start = time.process_time()
     t_total_start = time.perf_counter()
 
     disk_res = measure_disk_io(size_bytes)
@@ -8481,11 +8572,18 @@ def run_benchmark(
                 "throughput_mibs": None,
             }
 
-    ru_end = resource.getrusage(resource.RUSAGE_SELF)
     total_s = max(time.perf_counter() - t_total_start, 1e-9)
-    cpu_user_s = round(max(0.0, ru_end.ru_utime - ru_start.ru_utime), 6)
-    cpu_sys_s = round(max(0.0, ru_end.ru_stime - ru_start.ru_stime), 6)
-    peak_rss_bytes = _rss_bytes(ru_end.ru_maxrss)
+    if resource is not None and ru_start is not None:
+        ru_end = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_user_s = round(max(0.0, ru_end.ru_utime - ru_start.ru_utime), 6)
+        cpu_sys_s = round(max(0.0, ru_end.ru_stime - ru_start.ru_stime), 6)
+        cpu_total_s = round(cpu_user_s + cpu_sys_s, 6)
+        peak_rss_bytes = _rss_bytes(ru_end.ru_maxrss)
+    else:
+        cpu_user_s = round(max(0.0, time.process_time() - cpu_start), 6)
+        cpu_sys_s = 0.0
+        cpu_total_s = cpu_user_s
+        peak_rss_bytes = _windows_peak_rss_bytes()
 
     result: dict[str, Any] = {
         "timestamp": time.time(),
@@ -9116,8 +9214,11 @@ def notify(title: str, message: str, *, enabled: bool = True) -> bool:
     return False
 
 
-class _ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "UnixStreamServer"):
+    class _ThreadingUnixStreamServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+else:
+    _ThreadingUnixStreamServer = None  # type: ignore[assignment,misc]
 
 
 class DaemonService:
@@ -9168,7 +9269,7 @@ class DaemonService:
         self._active_futures: dict[str, Future[Any]] = {}
         self._lock = threading.Lock()
         self._http_server: http.server.ThreadingHTTPServer | None = None
-        self._unix_server: _ThreadingUnixStreamServer | None = None
+        self._unix_server: Any = None
         self._http_thread: threading.Thread | None = None
         self._unix_thread: threading.Thread | None = None
         self._loop_thread: threading.Thread | None = None
@@ -10279,15 +10380,22 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> i
     say(f"  config          {cpath}  " + Style.dim(f"[{cstate}]"))
     say("")
 
-    ok = True
+    registry = get_default_registry()
     for engine, binary in (("croc", "croc"), ("wormhole", "wormhole")):
         ver = engine_version(engine)
         if ver:
             say(f"  {Style.green('OK')}   {binary:<10} {Style.dim(ver)}")
         else:
-            ok = False
             say(f"  {Style.yellow('MISS')} {binary:<10} not on PATH")
             say(f"         {install_hint(engine)}")
+    for adapter in registry.transfer_engines():
+        if adapter.name in ("croc", "wormhole"):
+            continue
+        if adapter.is_available():
+            say(f"  {Style.green('OK')}   {adapter.name:<10} {Style.dim(adapter.version() or 'available')}")
+        else:
+            say(f"  {Style.dim('--')}   {adapter.name:<10} optional (not installed)")
+    ok = any(a.is_available() for a in registry.transfer_engines())
 
     try:
         import segno  # type: ignore
@@ -10329,7 +10437,8 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> i
         say("")
         if have("croc"):
             reachable = _probe("croc.schollz.com", 9009)
-            say(f"  {'OK  ' if reachable else 'WARN'} relay      croc.schollz.com:9009 {'reachable' if reachable else 'unreachable (firewall? try: croc --relay \"\" ...)'}")
+            croc_msg = "reachable" if reachable else "unreachable (firewall? try: croc --relay '' ...)"
+            say(f"  {'OK  ' if reachable else 'WARN'} relay      croc.schollz.com:9009 {croc_msg}")
         if have("wormhole"):
             reachable = _probe("relay.magic-wormhole.io", 4000)
             say(f"  {'OK  ' if reachable else 'WARN'} relay      relay.magic-wormhole.io:4000 {'reachable' if reachable else 'unreachable (proxy/firewall?)'}")
@@ -10465,7 +10574,8 @@ def do_send(
     total_size = len(text.encode("utf-8")) if text is not None else sum(path_size(p) for p in paths)
     route_decision = None
 
-    if engine == "auto" or (to_target and not engine):
+    pref_cfg = str(cfg.get("preferred_engine", "ask")).lower()
+    if engine == "auto" or (engine is None and pref_cfg in ("ask", "auto", "")):
         registry = get_default_registry()
         route_decision = evaluate_routes(
             registry=registry,
@@ -10477,10 +10587,13 @@ def do_send(
         )
         engine = route_decision.engine
         if not json_output:
-            say(f"  Selected: {engine}")
-            say(f"  Reason: {route_decision.reason}")
+            say(f"  Selected: {Style.cyan(engine)}")
+            say(f"  Reason:   {Style.dim(route_decision.reason)}")
     else:
-        engine = select_engine(engine, cfg=cfg, interactive=interactive)
+        if engine is None and pref_cfg in ("localsend", "lightning", "fsend"):
+            engine = pref_cfg
+        else:
+            engine = select_engine(engine, cfg=cfg, interactive=interactive)
         if to_target and engine in ("croc", "wormhole", "lightning", "fsend", "localsend"):
             registry = get_default_registry()
             route_decision = evaluate_routes(
@@ -10698,36 +10811,41 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def show_menu(cfg: dict[str, Any] | None = None) -> None:
-    """Print the interactive wormcroc menu."""
+    """Print the interactive WORMCROC 3.0 control-center menu."""
     cfg = cfg if cfg is not None else load_config()
     pref = cfg.get("preferred_engine", "ask")
     recv_dir = cfg.get("default_receive_dir") or default_downloads_dir()
+    registry = get_default_registry()
 
     say("")
-    say("  " + Style.bold("wormcroc") + f" {__version__}  " + Style.dim(REPO))
+    say("  " + Style.bold(f"wormcroc {__version__}") + "  " + Style.dim(REPO))
     say(rule())
     engines = []
-    for e in ("croc", "wormhole"):
-        v = engine_version(e)
+    for adapter in registry.transfer_engines():
+        avail = adapter.is_available()
         engines.append(
-            (Style.green("● ") if v else Style.yellow("○ "))
-            + e
-            + (Style.dim(" " + v) if v else Style.dim(" (not installed)"))
+            (Style.green("● ") if avail else Style.dim("○ ")) + adapter.name
         )
     say("  " + "   ".join(engines))
-    say("  " + Style.dim(f"preferred: {pref}   receive dir: {recv_dir}"))
+    say("  " + Style.dim(f"routing: {pref}   receive dir: {recv_dir}"))
     say(rule())
-    say("   " + Style.bold("1") + "  send files or a folder      " + Style.dim("croc - fastest"))
-    say("   " + Style.bold("2") + "  send files or a folder      " + Style.dim("magic-wormhole"))
-    say("   " + Style.bold("3") + "  send text")
-    say("   " + Style.bold("4") + "  receive  " + Style.dim("(paste a code)"))
-    say("   " + Style.bold("5") + "  doctor   " + Style.dim("(check install & relays)"))
-    say("   " + Style.bold("6") + "  qr       " + Style.dim("(generate QR for a code)"))
-    say("   " + Style.bold("7") + "  config   " + Style.dim("(view or change settings)"))
-    say("   " + Style.bold("q") + "  quit")
+    say("   " + Style.bold(" 1") + "  Send files/folders         " + Style.dim("automatic fastest-route selection"))
+    say("   " + Style.bold(" 2") + "  Receive                    " + Style.dim("QR, wormcroc:// link, or code"))
+    say("   " + Style.bold(" 3") + "  Select transfer engine     " + Style.dim("croc, wormhole, lightning, fsend, localsend"))
+    say("   " + Style.bold(" 4") + "  Nearby devices             " + Style.dim("discovery and pairing"))
+    say("   " + Style.bold(" 5") + "  Active transfers           " + Style.dim("live dashboard and controls"))
+    say("   " + Style.bold(" 6") + "  Transfer queue             " + Style.dim("priority and scheduling"))
+    say("   " + Style.bold(" 7") + "  Transfer history           " + Style.dim("search & inspect past transfers"))
+    say("   " + Style.bold(" 8") + "  Network & engine benchmark " + Style.dim("disk, hashing & loopback speed"))
+    say("   " + Style.bold(" 9") + "  Synchronization            " + Style.dim("Syncthing service"))
+    say("   " + Style.bold("10") + "  Browser gateway            " + Style.dim("FilePizza WebRTC gateway"))
+    say("   " + Style.bold("11") + "  Device manager             " + Style.dim("identity, trust & revoke"))
+    say("   " + Style.bold("12") + "  Configuration              " + Style.dim("preferences & short links"))
+    say("   " + Style.bold("13") + "  Doctor & diagnostics       " + Style.dim("engines, relays, URL handler"))
+    say("   " + Style.bold(" t") + "  Send text   " + Style.bold("v") + "  Verify file   " + Style.bold("q") + "  Quit")
     say(rule())
-    say("  " + Style.dim("Drag a file into this window (or type a path) to send it right away."))
-    say("  " + Style.dim("Type a code (for example 4-purple-horse) to receive."))
+    say("  " + Style.dim("Drag a file here (or type a path) for automatic fastest-route send."))
+    say("  " + Style.dim("Paste a wormcroc:// link or transfer code to receive immediately."))
     say("")
 
 
@@ -10760,8 +10878,34 @@ def recv_flow(
     return do_recv(code, engine=engine, dest=dest, yes=True, cfg=cfg, interactive=interactive)
 
 
+def _interactive_select_engine(cfg: dict[str, Any]) -> str | None:
+    """Prompt the user to pick any available transfer engine (1-5)."""
+    registry = get_default_registry()
+    adapters = registry.transfer_engines()
+    say("")
+    say("  " + Style.bold("Select Transfer Engine"))
+    for idx, ad in enumerate(adapters, 1):
+        avail = ad.is_available()
+        status = Style.green("ready") if avail else Style.dim("not installed")
+        ver = f" ({ad.version()})" if avail and ad.version() else ""
+        say(f"   {Style.bold(str(idx))}  {ad.name:<11} {status}{Style.dim(ver)}")
+    choice = prompt("  choose engine [1-5] › ")
+    if not choice or not choice.strip().isdigit():
+        return None
+    pos = int(choice.strip()) - 1
+    if pos < 0 or pos >= len(adapters):
+        return None
+    picked = adapters[pos]
+    if not picked.is_available():
+        say("  " + Style.yellow(f"{picked.name} is not installed/available."))
+        if picked.name in ("croc", "wormhole"):
+            say("  " + install_hint(picked.name))
+        return None
+    return picked.name
+
+
 def interactive() -> int:
-    """Run the interactive drag-and-drop menu loop."""
+    """Run the WORMCROC 3.0 interactive control-center loop."""
     cfg = load_config()
     show_menu(cfg)
     while True:
@@ -10778,71 +10922,184 @@ def interactive() -> int:
             cfg = load_config()
             show_menu(cfg)
             continue
-        if low in ("1", "2"):
-            engine = "croc" if low == "1" else "wormhole"
-            if not have(engine_binary(engine)):
-                say("  " + Style.yellow(f"{engine} is not installed."))
-                say("  " + install_hint(engine))
-                continue
+
+        if low == "1":
             typed = prompt("  drag files here or type a path › ")
             if typed is None or not typed.strip():
                 continue
+            target_peer = prompt("  target host/IP (blank for auto/relay) › ")
             try:
-                send_flow(parse_file_args(typed), engine, cfg=cfg, interactive=True)
-            except SystemExit:
-                pass
-            say("")
-            continue
-        if low == "3":
-            try:
-                eng = select_engine(None, cfg=cfg, interactive=True)
-            except SystemExit:
-                continue
-            msg = prompt("  text to send › ")
-            if msg is None or not msg.strip():
-                continue
-            try:
-                do_send([], eng, text=msg, cfg=cfg, interactive=True)
-            except SystemExit:
-                pass
-            say("")
-            continue
-        if low in ("4", "get", "recv", "receive"):
-            code = prompt("  paste the code › ")
-            if code is None or not code.strip():
-                continue
-            parts = parse_file_args(code)
-            try:
-                recv_flow(parts[0] if parts else code, cfg=cfg, interactive=True)
-            except SystemExit:
-                pass
-            say("")
-            continue
-        if low in ("5", "doctor"):
-            cmd_doctor(argparse.Namespace(no_net=False), cfg=cfg)
-            continue
-        if low in ("6", "qr"):
-            code = prompt("  enter code for QR › ")
-            if code is None or not code.strip():
-                continue
-            try:
-                cmd_qr(
-                    argparse.Namespace(
-                        code=code.strip(),
-                        engine=None,
-                        svg=None,
-                        png=None,
-                        no_terminal=False,
-                    ),
+                paths, bad = resolve_paths(parse_file_args(typed))
+                if bad:
+                    die(describe_missing(bad[0]))
+                do_send(
+                    paths,
+                    "auto",
                     cfg=cfg,
+                    interactive=True,
+                    to_target=(target_peer.strip() if target_peer and target_peer.strip() else None),
                 )
             except SystemExit:
                 pass
             say("")
             continue
-        if low in ("7", "config"):
+
+        if low in ("2", "get", "recv", "receive"):
+            raw_in = prompt("  paste wormcroc:// link, code, or URL › ")
+            if raw_in is None or not raw_in.strip():
+                continue
+            cleaned = raw_in.strip()
+            try:
+                if cleaned.startswith("wormcroc://"):
+                    handle_receive_uri(cleaned, cfg=cfg, hold=False)
+                else:
+                    parts = parse_file_args(cleaned)
+                    recv_flow(parts[0] if parts else cleaned, cfg=cfg, interactive=True)
+            except SystemExit:
+                pass
+            say("")
+            continue
+
+        if low == "3":
+            eng = _interactive_select_engine(cfg)
+            if not eng:
+                continue
+            typed = prompt(f"  [{eng}] drag files here or type a path › ")
+            if typed is None or not typed.strip():
+                continue
+            target_peer = None
+            if eng == "localsend":
+                tp = prompt("  LocalSend receiver host[:port] (default 127.0.0.1:53317) › ")
+                target_peer = tp.strip() if tp and tp.strip() else "127.0.0.1:53317"
+            try:
+                paths, bad = resolve_paths(parse_file_args(typed))
+                if bad:
+                    die(describe_missing(bad[0]))
+                do_send(paths, eng, cfg=cfg, interactive=True, to_target=target_peer)
+            except SystemExit:
+                pass
+            say("")
+            continue
+
+        if low in ("4", "devices", "discover"):
+            say("  " + Style.dim("Scanning LAN / mDNS for nearby devices..."))
+            found = discover_devices(timeout=2.0)
+            trusted = {d["device_id"] for d in list_trusted_devices()}
+            for d in found:
+                d["trusted"] = d.get("device_id") in trusted
+            say(render_devices(found))
+            pair_id = prompt("  enter device_id to trust (or Enter to skip) › ")
+            if pair_id and pair_id.strip():
+                trust_device(pair_id.strip(), name=pair_id.strip())
+                say(Style.green(f"  trusted: {pair_id.strip()}"))
+            continue
+
+        if low == "5":
+            q = TransferQueue()
+            rows = q.list_queue()
+            say(render_dashboard(rows))
+            act = prompt("  action: [p]ause <id> / [r]esume <id> / [c]ancel <id> / [x]retry <id> / Enter › ")
+            if act and act.strip():
+                parts = act.strip().split(None, 1)
+                if len(parts) == 2:
+                    op, tid = parts[0].lower(), parts[1].strip()
+                    if op in ("p", "pause"):
+                        say(f"  paused={q.pause(tid)}")
+                    elif op in ("r", "resume"):
+                        say(f"  resumed={q.resume(tid)}")
+                    elif op in ("c", "cancel"):
+                        say(f"  cancelled={q.cancel(tid)}")
+                    elif op in ("x", "retry"):
+                        say(f"  retried={q.retry(tid)}")
+            continue
+
+        if low == "6":
+            cmd_queue(argparse.Namespace(state=None, json=False))
+            continue
+
+        if low == "7":
+            qstr = prompt("  search query (Enter for recent) › ")
+            rows = search_history(query=(qstr.strip() if qstr and qstr.strip() else ""), limit=25)
+            say(render_history(rows))
+            continue
+
+        if low == "8":
+            sz = prompt("  benchmark size (e.g. 1MB, 10MB; default 10MB) › ")
+            size_spec = sz.strip() if sz and sz.strip() else "10MB"
+            cmd_benchmark(argparse.Namespace(size=size_spec, all=True, json=False))
+            continue
+
+        if low == "9":
+            ad = SyncthingAdapter()
+            say(json.dumps(ad.status(), indent=2, default=str))
+            continue
+
+        if low == "10":
+            ad = FilePizzaAdapter()
+            say(json.dumps(ad.probe_health(), indent=2, default=str))
+            continue
+
+        if low == "11":
+            ident = load_or_create_identity()
+            say(f"  Local device : {ident.device_name} ({ident.device_id})")
+            say(f"  Fingerprint  : {ident.public_fingerprint}")
+            say(render_devices(list_trusted_devices()))
+            act = prompt("  [t]rust <id> / [r]evoke <id> / Enter › ")
+            if act and act.strip():
+                parts = act.strip().split(None, 1)
+                if len(parts) == 2:
+                    if parts[0].lower() in ("t", "trust"):
+                        trust_device(parts[1].strip(), name=parts[1].strip())
+                        say(Style.green(f"  trusted: {parts[1].strip()}"))
+                    elif parts[0].lower() in ("r", "revoke"):
+                        say(f"  revoked={revoke_device(parts[1].strip())}")
+            continue
+
+        if low == "12":
             cmd_config(argparse.Namespace(config_action="show"))
-            say("  " + Style.dim("Use `wormcroc config set <key> <value>` to change settings."))
+            kv = prompt("  set <key> <value> (or Enter to skip) › ")
+            if kv and kv.strip():
+                parts = kv.strip().split(None, 1)
+                if len(parts) == 2:
+                    try:
+                        set_config_value(parts[0], parts[1])
+                        cfg = load_config()
+                        say(Style.green(f"  updated {parts[0]}"))
+                    except ValueError as exc:
+                        say(Style.red(f"  {exc}"))
+            continue
+
+        if low == "13":
+            cmd_doctor(argparse.Namespace(no_net=False, engines=True), cfg=cfg)
+            continue
+
+        if low == "t":
+            msg = prompt("  text to send › ")
+            if msg is None or not msg.strip():
+                continue
+            try:
+                do_send([], None, text=msg, cfg=cfg, interactive=True)
+            except SystemExit:
+                pass
+            say("")
+            continue
+
+        if low == "v":
+            fpath = prompt("  file path to verify (BLAKE3/SHA-256) › ")
+            if fpath and fpath.strip():
+                paths, bad = resolve_paths(parse_file_args(fpath))
+                if bad or not paths:
+                    say(Style.red(f"  file not found: {fpath}"))
+                else:
+                    say(json.dumps(verify_file(paths[0]), indent=2))
+            continue
+
+        if line.startswith("wormcroc://"):
+            try:
+                handle_receive_uri(line, cfg=cfg, hold=False)
+            except SystemExit:
+                pass
+            say("")
             continue
 
         if low.startswith(("get ", "recv ", "receive ", "download ")):
@@ -10870,13 +11127,12 @@ def interactive() -> int:
             say("")
             continue
 
-        # Anything else is treated as one or more paths (drag & drop).
+        # Drag & drop or bare path initiates automatic fastest-route selection.
         try:
-            send_flow(parse_file_args(line), None, cfg=cfg, interactive=True)
+            send_flow(parse_file_args(line), "auto", cfg=cfg, interactive=True)
         except SystemExit:
             pass
         say("")
-
 
 def _parse_size_spec(spec: str) -> int:
     """Parse a size string like '10MB', '1GB', '1MB', or '1048576' into bytes."""

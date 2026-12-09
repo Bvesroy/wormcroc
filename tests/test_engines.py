@@ -65,6 +65,7 @@ def test_resolve_paths_powershell_ampersand_quote(tmp_path):
 
 def test_resolve_paths_home_env_and_tilde(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     target = tmp_path / "home file.txt"
     target.write_text("home", encoding="utf-8")
     good, bad = utils.resolve_paths(["$HOME/home file.txt", "${HOME}/home file.txt", "~/home file.txt"])

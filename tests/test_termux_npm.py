@@ -110,6 +110,20 @@ def test_shim_no_auto_install_opt_out(tmp_path):
     assert not pkg_calls.exists()
 
 
+def test_postinstall_provisions_engines_on_termux(tmp_path):
+    """npm postinstall must provision croc (+magic-wormhole) like install.sh,
+    not just Python: a fresh Termux otherwise dies on first receive with
+    'croc is not installed or not on PATH' (user-reported regression)."""
+    env, pkg_calls = _fake_termux(tmp_path)
+    res = _run_node(POSTINSTALL, [], env)
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    calls = pkg_calls.read_text(encoding="utf-8")
+    assert "install -y croc" in calls
+    # wormhole goes through the fake python shim's pip (exit 0 in harness);
+    # the postinstall log line proves the attempt was made.
+    assert "magic-wormhole" in (res.stdout + res.stderr)
+
+
 def test_postinstall_provisions_python_and_venv_on_termux(tmp_path):
     env, pkg_calls = _fake_termux(tmp_path)
     res = _run_node(POSTINSTALL, [], env)

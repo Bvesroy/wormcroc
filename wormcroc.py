@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 from urllib.parse import urlparse
 
-__version__ = "3.1.2"
+__version__ = "3.1.3"
 
 # ==========================================================================
 # utils.py

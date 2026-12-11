@@ -6,9 +6,13 @@
 // Python, which wormcroc.py needs. This script best-effort provisions
 // Python via pkg and an isolated venv (with segno for QR codes) at
 // $PREFIX/share/wormcroc/venv -- the same location install.sh and
-// bin/wormcroc.js already probe. It never fails the npm install: every
-// step warns and exits 0 so desktop installs are completely unaffected.
-// Opt out with WORMCROC_NO_AUTO_INSTALL=1.
+// bin/wormcroc.js already probe. It also provisions the transfer engines
+// (croc via pkg, magic-wormhole via pip) at parity with install.sh's
+// WORMCROC_INSTALL_ENGINES handling, so `npm install -g wormcroc` on a
+// fresh Termux yields a working wormcroc, not just a launcher. It never
+// fails the npm install: every step warns and exits 0 so desktop installs
+// are completely unaffected. Opt out with WORMCROC_NO_AUTO_INSTALL=1, or
+// limit engines with WORMCROC_INSTALL_ENGINES=croc|wormhole|both|none.
 
 const { spawnSync } = require("child_process");
 const fs = require("fs");
@@ -55,6 +59,7 @@ function main() {
   if (process.env.WORMCROC_NO_AUTO_INSTALL === "1") {
     console.log("wormcroc: Termux auto-provisioning skipped (WORMCROC_NO_AUTO_INSTALL=1).");
     console.log("wormcroc: ensure Python 3.8+ is available: pkg install python");
+    console.log("wormcroc: engines: pkg install croc  (and for wormhole: pip install magic-wormhole)");
     return 0;
   }
 
@@ -96,6 +101,42 @@ function main() {
       console.log("wormcroc: segno installed in venv (QR support enabled)");
     } else {
       console.warn("wormcroc: could not install segno (offline?); QR features may be limited, wormcroc still works.");
+    }
+  }
+
+  // Engines at parity with install.sh (WORMCROC_INSTALL_ENGINES, default both):
+  // a fresh Termux has neither binary, and wormcroc needs at least one to
+  // transfer anything. Each probe checks PATH then $PREFIX/bin explicitly
+  // (the postinstall PATH may legitimately lack $PREFIX/bin).
+  const engPref = (process.env.WORMCROC_INSTALL_ENGINES || "both").toLowerCase();
+  const wantCroc = engPref === "both" || engPref === "croc";
+  const wantWormhole = engPref === "both" || engPref === "wormhole";
+  const probeBinary = (name) => {
+    if (fs.existsSync(path.join(prefix, "bin", name))) return true;
+    const res = spawnSync(name, ["--version"], { stdio: "ignore", timeout: 10000 });
+    return !res.error && res.status === 0;
+  };
+
+  if (wantCroc && !probeBinary("croc")) {
+    console.log("wormcroc: croc engine not found - installing it via pkg (one-time setup)...");
+    const res = spawnSync("pkg", ["install", "-y", "croc"], { stdio: "inherit", timeout: 600000 });
+    if (!res.error && res.status === 0 && probeBinary("croc")) {
+      console.log("wormcroc: croc engine installed");
+    } else {
+      console.warn("wormcroc: could not auto-install croc. Run manually: pkg install croc");
+    }
+  }
+
+  if (wantWormhole && !probeBinary("wormhole")) {
+    console.log("wormcroc: magic-wormhole engine not found - installing it via pip (one-time setup)...");
+    const res = spawnSync(py, ["-m", "pip", "install", "magic-wormhole"], {
+      stdio: "inherit",
+      timeout: 600000,
+    });
+    if (!res.error && res.status === 0 && probeBinary("wormhole")) {
+      console.log("wormcroc: magic-wormhole engine installed");
+    } else {
+      console.warn("wormcroc: could not auto-install magic-wormhole. Run manually: pip install magic-wormhole");
     }
   }
   return 0;

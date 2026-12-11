@@ -13,6 +13,12 @@ Read the latest entries before editing, and prepend a new entry after every chan
 
 ## Change Log
 
+### 2026-12-12 02:20 IST — v3.1.3 — npm postinstall provisions croc + magic-wormhole on Termux (OpenCode / Muse Ember)
+- **Commit:** `731e6fb` (`main`)
+- **Changes:** `scripts/postinstall.js` Termux provisioning now also installs both transfer engines at `npm install -g wormcroc` time — croc via `pkg install -y croc`, magic-wormhole via `<python> -m pip install magic-wormhole` — at parity with `install.sh`'s `WORMCROC_INSTALL_ENGINES` handling (default both; `none|croc|wormhole` respected; probes check `$PREFIX/bin` explicitly; every step best-effort/warn-only, opt out `WORMCROC_NO_AUTO_INSTALL=1`). User-reported: fresh-Termux npm install worked (3.1.1 Python) but first receive died 'croc is not installed' because engines were only ever provisioned by install.sh / runtime ensure (3.1.2). Supersedes 3.1.2 for npm (3.1.2 never published to npm; runtime auto-install retained).
+- **Verified:** `node --check scripts/postinstall.js`, `build_single.py --check` ok (3.1.3), `pytest tests/test_termux_npm.py tests/test_termux_croc.py tests/test_installers.py` (**14 passed**, incl. new `test_postinstall_provisions_engines_on_termux` asserting `pkg install -y croc` in fake-Termux harness), full `pytest -q` (**145 passed, 3 skipped**).
+- **Published:** GitHub (`ok`), GitLab (`ok`), npm (`pending browser auth — run \`npm publish --access public\`, complete the npmjs.com auth URL`)
+
 ### 2026-12-12 02:05 IST — v3.1.2 — Termux missing-croc auto-install on receive/send (OpenCode / Muse Ember, swarm)
 - **Commit:** `abfdb52` (`main`)
 - **Changes:** `engines.ensure_engine()` — on Termux, best-effort `pkg install -y croc` (wormhole via pip) when the engine binary is missing, opt-out `WORMCROC_NO_AUTO_INSTALL=1`; wired into `receive.do_recv` (croc/wormhole branches) and `cli.py` send path (replaces bare `require_engine`); receive `FileNotFoundError` die now includes the platform install hint. Root cause: fresh Termux only got Python provisioned (3.1.1), croc is a separate Termux-main package (`1:11.7.2`, verified on F23) so first receive died 'croc is not installed or not on PATH'.

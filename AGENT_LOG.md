@@ -13,6 +13,12 @@ Read the latest entries before editing, and prepend a new entry after every chan
 
 ## Change Log
 
+### 2026-12-12 02:05 IST — v3.1.2 — Termux missing-croc auto-install on receive/send (OpenCode / Muse Ember, swarm)
+- **Commit:** `abfdb52` (`main`)
+- **Changes:** `engines.ensure_engine()` — on Termux, best-effort `pkg install -y croc` (wormhole via pip) when the engine binary is missing, opt-out `WORMCROC_NO_AUTO_INSTALL=1`; wired into `receive.do_recv` (croc/wormhole branches) and `cli.py` send path (replaces bare `require_engine`); receive `FileNotFoundError` die now includes the platform install hint. Root cause: fresh Termux only got Python provisioned (3.1.1), croc is a separate Termux-main package (`1:11.7.2`, verified on F23) so first receive died 'croc is not installed or not on PATH'.
+- **Verified:** `pytest tests/test_termux_croc.py tests/test_termux_npm.py tests/test_installers.py` (**13 passed**), full `pytest -q` (**144 passed, 3 skipped**), `build_single.py --check` ok, `wormcroc.py --version` = 3.1.2, stripped-PATH receive repro dies with install hint. Device-side: F23 already has croc 11.7.2; fresh device needs `pkg install -y croc` once (or this update auto-installs on first receive).
+- **Published:** GitHub (`ok`), GitLab (`ok`), npm (`ok`)
+
 ### 2026-12-12 01:26 IST — v3.1.1 — Fix `npm install -g wormcroc` on Termux (OpenCode / Muse Ember)
 - **Changes:**
   - Added npm `postinstall` (`scripts/postinstall.js`, shipped in package `files`): on Termux only, best-effort provisions Python via `pkg install -y python` and creates `$PREFIX/share/wormcroc/venv` with `segno` (the layout `install.sh`/`bin/wormcroc.js` already probe); never fails the npm install, no-op off Termux, opt out with `WORMCROC_NO_AUTO_INSTALL=1`.

@@ -1,6 +1,6 @@
 {
   "name": "wormcroc",
-  "version": "3.1.1",
+  "version": "3.1.2",
   "description": "Universal, intelligent file transfer platform combining croc, Magic Wormhole, LocalSend v2, Lightning P2P, fsend, Syncthing, and FilePizza.",
   "license": "MIT",
   "author": "Bvesroy",

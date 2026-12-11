@@ -12,10 +12,13 @@ from .chunking import verify_file
 from .config import default_downloads_dir, load_config
 from .store import record_history
 from .engines import (
+    INSTALL_HINTS,
     clean_code,
     croc_uses_env_secret,
     detect_engine,
     engine_binary,
+    ensure_engine,
+    install_hint,
     select_engine,
 )
 from .utils import Style, die, prompt, resolve_paths, rule, say
@@ -145,6 +148,7 @@ def do_recv(
     try:
         try:
             if engine == "croc":
+                ensure_engine("croc")
                 cmd = [engine_binary("croc")] + (["--yes"] if yes else [])
                 env = dict(os.environ)
                 if croc_uses_env_secret():
@@ -153,6 +157,7 @@ def do_recv(
                     cmd.append(code)
                 rc = subprocess.run(cmd, cwd=staging_dir, env=env).returncode
             elif engine == "wormhole":
+                ensure_engine("wormhole")
                 cmd = [engine_binary("wormhole"), "receive"]
                 if yes:
                     cmd.append("--accept-file")
@@ -168,7 +173,8 @@ def do_recv(
             say("\n  cancelled")
             rc = 130
         except FileNotFoundError:
-            die(f"{engine} is not installed or not on PATH")
+            hint = install_hint(engine) if engine in INSTALL_HINTS else "install the matching transfer engine"
+            die(f"{engine} is not installed or not on PATH\n  {hint}")
 
         if rc != 0:
             say(

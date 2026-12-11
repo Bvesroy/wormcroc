@@ -40,6 +40,7 @@ from .engines import (
     detect_engine,
     engine_binary,
     engine_version,
+    ensure_engine,
     gen_code,
     install_hint,
     make_zip,
@@ -401,7 +402,7 @@ def do_send(
             )
 
     if engine in ("croc", "wormhole"):
-        require_engine(engine)
+        ensure_engine(engine)
     else:
         registry = get_default_registry()
         adapter = registry.get(engine)

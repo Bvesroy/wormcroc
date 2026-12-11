@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 from urllib.parse import urlparse
 
-__version__ = "3.1.1"
+__version__ = "3.1.2"
 
 # ==========================================================================
 # utils.py
@@ -2932,6 +2932,34 @@ def require_engine(engine: str) -> None:
         )
 
 
+def ensure_engine(engine: str) -> None:
+    """Make sure *engine*'s binary exists, auto-installing on Termux if needed.
+
+    Fresh Termux installs only provision Python (see 3.1.1 npm postinstall);
+    the croc/wormhole engine binaries are separate Termux packages, so a
+    first receive used to die with a bare 'not on PATH'. On Termux we run
+    the package install best-effort (opt out: WORMCROC_NO_AUTO_INSTALL=1),
+    then fall through to require_engine()'s install hint if still missing.
+    Off Termux this is exactly require_engine().
+    """
+    if have(engine_binary(engine)):
+        return
+    if IS_TERMUX and os.environ.get("WORMCROC_NO_AUTO_INSTALL") != "1":
+        if engine == "croc":
+            cmd = ["pkg", "install", "-y", "croc"]
+        elif engine == "wormhole":
+            cmd = [sys.executable, "-m", "pip", "install", "magic-wormhole"]
+        else:
+            cmd = None
+        if cmd:
+            say(f"  {Style.yellow(engine_binary(engine) + ' not found — installing it (Termux auto-install)…')}")
+            try:
+                subprocess.run(cmd, timeout=900)
+            except Exception:
+                pass
+    require_engine(engine)
+
+
 def select_engine(
     preferred: str | None = None,
     cfg: dict[str, Any] | None = None,
@@ -3330,6 +3358,7 @@ def do_recv(
     try:
         try:
             if engine == "croc":
+                ensure_engine("croc")
                 cmd = [engine_binary("croc")] + (["--yes"] if yes else [])
                 env = dict(os.environ)
                 if croc_uses_env_secret():
@@ -3338,6 +3367,7 @@ def do_recv(
                     cmd.append(code)
                 rc = subprocess.run(cmd, cwd=staging_dir, env=env).returncode
             elif engine == "wormhole":
+                ensure_engine("wormhole")
                 cmd = [engine_binary("wormhole"), "receive"]
                 if yes:
                     cmd.append("--accept-file")
@@ -3353,7 +3383,8 @@ def do_recv(
             say("\n  cancelled")
             rc = 130
         except FileNotFoundError:
-            die(f"{engine} is not installed or not on PATH")
+            hint = install_hint(engine) if engine in INSTALL_HINTS else "install the matching transfer engine"
+            die(f"{engine} is not installed or not on PATH\n  {hint}")
 
         if rc != 0:
             say(
@@ -10767,7 +10798,7 @@ def do_send(
             )
 
     if engine in ("croc", "wormhole"):
-        require_engine(engine)
+        ensure_engine(engine)
     else:
         registry = get_default_registry()
         adapter = registry.get(engine)

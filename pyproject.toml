@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wormcroc"
-version = "3.1.1"
+version = "3.1.2"
 description = "Unified file transfer platform across croc, magic-wormhole, lightning-p2p, fsend, LocalSend, Syncthing, and FilePizza."
 readme = "README.md"
 license = {text = "MIT"}

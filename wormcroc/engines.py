@@ -12,7 +12,7 @@ import urllib.parse
 import zipfile
 from typing import Any
 
-from .utils import Style, die, have, os_label, prompt, say
+from .utils import IS_TERMUX, Style, die, have, os_label, prompt, say
 
 # --------------------------------------------------------------------------
 # words used to build codes (512 short, unambiguous English words)
@@ -360,6 +360,34 @@ def require_engine(engine: str) -> None:
             f"{engine_binary(engine)} is not installed.\n"
             f"  {install_hint(engine)}"
         )
+
+
+def ensure_engine(engine: str) -> None:
+    """Make sure *engine*'s binary exists, auto-installing on Termux if needed.
+
+    Fresh Termux installs only provision Python (see 3.1.1 npm postinstall);
+    the croc/wormhole engine binaries are separate Termux packages, so a
+    first receive used to die with a bare 'not on PATH'. On Termux we run
+    the package install best-effort (opt out: WORMCROC_NO_AUTO_INSTALL=1),
+    then fall through to require_engine()'s install hint if still missing.
+    Off Termux this is exactly require_engine().
+    """
+    if have(engine_binary(engine)):
+        return
+    if IS_TERMUX and os.environ.get("WORMCROC_NO_AUTO_INSTALL") != "1":
+        if engine == "croc":
+            cmd = ["pkg", "install", "-y", "croc"]
+        elif engine == "wormhole":
+            cmd = [sys.executable, "-m", "pip", "install", "magic-wormhole"]
+        else:
+            cmd = None
+        if cmd:
+            say(f"  {Style.yellow(engine_binary(engine) + ' not found — installing it (Termux auto-install)…')}")
+            try:
+                subprocess.run(cmd, timeout=900)
+            except Exception:
+                pass
+    require_engine(engine)
 
 
 def select_engine(

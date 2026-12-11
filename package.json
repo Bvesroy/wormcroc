@@ -7,7 +7,7 @@
   "homepage": "https://github.com/Bvesroy/wormcroc",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Bvesroy/wormcroc.git"
+    "url": "git+https://github.com/Bvesroy/wormcroc.git"
   },
   "bugs": {
     "url": "https://github.com/Bvesroy/wormcroc/issues"

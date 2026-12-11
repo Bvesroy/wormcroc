@@ -9,6 +9,29 @@ const path = require("path");
 const pkgRoot = path.resolve(__dirname, "..");
 const entryPy = path.join(pkgRoot, "wormcroc.py");
 
+function isTermux() {
+  return (
+    (process.env.PREFIX || "").includes("com.termux") ||
+    Boolean(process.env.TERMUX_VERSION) ||
+    fs.existsSync("/data/data/com.termux/files/usr")
+  );
+}
+
+function autoInstallEnabled() {
+  return process.env.WORMCROC_NO_AUTO_INSTALL !== "1";
+}
+
+// Termux fallback: a fresh Termux install has no Python, so `npm install -g
+// wormcroc` alone used to produce a broken command. Install Python via pkg
+// once (the npm postinstall normally does this already; this covers
+// --ignore-scripts installs) and let the caller re-probe.
+function tryTermuxPythonInstall() {
+  if (!isTermux() || !autoInstallEnabled()) return false;
+  console.error("wormcroc: Python 3 not found on Termux - installing it via pkg (one-time setup)...");
+  const res = spawnSync("pkg", ["install", "-y", "python"], { stdio: "inherit" });
+  return !res.error && res.status === 0;
+}
+
 function pythonCandidates() {
   const candidates = [];
   if (process.platform === "win32") {
@@ -28,6 +51,14 @@ function pythonCandidates() {
       const termuxVenv = path.join(process.env.PREFIX, "share", "wormcroc", "venv", "bin", "python");
       if (fs.existsSync(termuxVenv)) {
         candidates.push([termuxVenv, []]);
+      }
+      // Explicit $PREFIX/bin probes: Termux non-interactive shells may run
+      // with a trimmed PATH that still contains pkg-managed binaries.
+      for (const name of ["python3", "python"]) {
+        const termuxPy = path.join(process.env.PREFIX, "bin", name);
+        if (fs.existsSync(termuxPy)) {
+          candidates.push([termuxPy, []]);
+        }
       }
     }
     candidates.push(["python3", []], ["python", []]);
@@ -54,12 +85,22 @@ if (!fs.existsSync(entryPy)) {
   process.exit(1);
 }
 
-const py = findPython();
+let py = findPython();
+if (!py && tryTermuxPythonInstall()) {
+  py = findPython();
+}
 if (!py) {
-  console.error("wormcroc requires Python 3.8+ on PATH.");
-  console.error("Install Python and re-run, or use the one-line installer:");
-  console.error("  macOS/Linux: curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh");
-  console.error("  Windows:     irm https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.ps1 | iex");
+  if (isTermux()) {
+    console.error("wormcroc requires Python 3.8+ on Termux.");
+    console.error("Install it and re-run:");
+    console.error("  pkg install python");
+    console.error("Then optional QR support: pip install segno");
+  } else {
+    console.error("wormcroc requires Python 3.8+ on PATH.");
+    console.error("Install Python and re-run, or use the one-line installer:");
+    console.error("  macOS/Linux: curl -fsSL https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.sh | sh");
+    console.error("  Windows:     irm https://raw.githubusercontent.com/Bvesroy/wormcroc/main/install.ps1 | iex");
+  }
   process.exit(1);
 }
 

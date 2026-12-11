@@ -55,6 +55,8 @@ npm install -g wormcroc
 npx wormcroc
 ```
 
+**Termux:** `pkg install nodejs` first, then `npm install -g wormcroc`. On Termux the npm `postinstall` (and, as a fallback, the first `wormcroc` run) automatically installs Python via `pkg install -y python` and creates an isolated venv with `segno` at `$PREFIX/share/wormcroc/venv`, so the npm package works standalone. Set `WORMCROC_NO_AUTO_INSTALL=1` to opt out of this auto-provisioning.
+
 ### Optional: BLAKE3 hardware-accelerated hashing
 
 ```sh
@@ -83,6 +85,7 @@ pip install "wormcroc[blake3]"
 | `WORMCROC_INSTALL_ENGINES` | Non-interactive engine install choice: `croc`, `wormhole`, `both`, or `none`. |
 | `WORMCROC_NO_HANDLER` | Set to `1` to skip `wormcroc://` URL handler registration. |
 | `WORMCROC_TERMUX_EXTERNAL_APPS` | Set to `1` on Termux to consent to `allow-external-apps = true` in `~/.termux/termux.properties`. |
+| `WORMCROC_NO_AUTO_INSTALL` | Set to `1` on Termux to disable auto-provisioning of Python/venv/segno by the npm `postinstall` and the `wormcroc` shim (you then manage Python yourself, e.g. `pkg install python`). |
 
 ### Manual install (single file, no script)
 

@@ -13,6 +13,13 @@ Read the latest entries before editing, and prepend a new entry after every chan
 
 ## Change Log
 
+### 2026-12-12 01:26 IST — v3.1.1 — Fix `npm install -g wormcroc` on Termux (OpenCode / Muse Ember)
+- **Changes:**
+  - Added npm `postinstall` (`scripts/postinstall.js`, shipped in package `files`): on Termux only, best-effort provisions Python via `pkg install -y python` and creates `$PREFIX/share/wormcroc/venv` with `segno` (the layout `install.sh`/`bin/wormcroc.js` already probe); never fails the npm install, no-op off Termux, opt out with `WORMCROC_NO_AUTO_INSTALL=1`.
+  - Hardened `bin/wormcroc.js`: explicit `$PREFIX/bin/python3|python` probes, Termux runtime fallback (`pkg install -y python` then re-probe, covers `--ignore-scripts` installs), and Termux-specific missing-Python instructions; README npm-on-Termux notes + `WORMCROC_NO_AUTO_INSTALL` doc row; bumped version to `3.1.1`. Root cause: fresh Termux has Node but no Python, so the npm package installed yet `wormcroc` could not run.
+- **Verified:** `node --check` on both JS files, `python3 scripts/build_single.py --check` (ok, 3.1.1), `python3 wormcroc.py doctor --no-net --engines` (ok), `pytest tests/test_termux_npm.py tests/test_installers.py` (**8 passed**), full `pytest -q` (**136 passed, 3 skipped, 3 failed** — all 3 are live wormhole-loopback E2E failing on external `relay.magic-wormhole.io` 502 Bad Gateway, unrelated to this change), and a simulated-Termux (fake `pkg`, no `python3` on PATH) `npm install -g` from the packed 3.1.1 tarball → `wormcroc --version` prints `wormcroc 3.1.1` with venv provisioned (**ok**).
+- **Published:** GitHub (`ok`), GitLab (`ok`), npm (`skipped` — publish blocked by expired/invalid npm auth, E401/E404; maintainer must run `npm login` then `npm publish --access public`)
+
 ### 2026-12-09 23:18 IST — v3.1.0 — Optional Custom Receiving Codes for Croc & Wormhole (Antigravity)
 - **Changes:**
   - Added `validate_custom_code()`, `build_custom_code()`, and 2-part wormhole `detect_engine()` support in `wormcroc/engines.py` (enforces 6+ chars for `croc`, preserves `N-phrase` or auto-prefixes `1..999` nameplate for `wormhole`, rejects unsafe chars).
